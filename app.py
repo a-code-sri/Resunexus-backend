@@ -33,8 +33,9 @@ from  llm_service.llm import (
     extract_skills_from_jd,
     score_cv_for_criterion,
 )
-from  models.app_models import CriterionRequest
-from  processing.file_processing import process_cv
+from  llm_service.rate_limiter import DailyQuotaExceeded
+from  models.app_models import CriterionRequest, ProcessingStatus
+from  processing.file_processing import process_batch
 
 from  routes.auth_routes import router as auth_router
 from  database_service.authentication.auth_dependency import get_current_user
@@ -50,7 +51,7 @@ load_dotenv()
 logging.basicConfig(level=logging.INFO)
 
 # Max parallel LLM calls when re-scoring one criterion across all resumes
-CRITERION_CONCURRENCY = 4
+CRITERION_CONCURRENCY = 3
 
 
 def compute_total(scores, weights=None):
@@ -122,8 +123,9 @@ async def upload_jd(
 
     current_session.processed_files.clear()
 
-    current_session.status.processed = 0
-    current_session.status.total = 0
+    current_session.generation += 1          # stops any running batch
+
+    current_session.status = ProcessingStatus()
 
     return {
         "message": "JD uploaded successfully.",
@@ -159,70 +161,78 @@ async def upload_cv(
             detail="Only PDF and ZIP resumes are supported."
         )
 
+    if current_session.status.processing:
+        raise HTTPException(
+            status_code=409,
+            detail="Resumes are still being processed. Please wait for them to finish."
+        )
+
+    files = []      # (filename, bytes) that still need grading
+    skipped = 0     # already graded earlier in this session
+
     if filename.endswith(".zip"):
 
         zip_bytes = await file.read()
 
-        with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+        try:
+            zf = zipfile.ZipFile(io.BytesIO(zip_bytes))
+        except zipfile.BadZipFile:
+            raise HTTPException(status_code=400, detail="The ZIP file is not valid.")
 
-            pdf_files = [
-                f
-                for f in zf.infolist()
-                if (
-                    not f.is_dir()
-                    and
-                    (f.filename.lower().endswith(".pdf") or f.filename.lower().endswith(".docx"))
-                )
-            ]
+        with zf:
 
-            current_session.status.total = len(pdf_files)
-            current_session.status.processed = 0
+            for info in zf.infolist():
 
-            for info in pdf_files:
+                name = info.filename.lower()
 
-                if info.filename in current_session.processed_files:
+                if info.is_dir() or not (name.endswith(".pdf") or name.endswith(".docx")):
                     continue
 
-                pdf_bytes = zf.read(info)
+                if info.filename in current_session.processed_files:
+                    skipped += 1
+                    continue
 
-                await process_cv(
-                    info.filename,
-                    pdf_bytes
-                )
-                current_session.status.processed += 1
-        background_tasks.add_task(sync_session_to_database, current_session.email)
+                files.append((info.filename, zf.read(info)))
+
+    else:
+
+        if file.filename in current_session.processed_files:
+
+            raise HTTPException(
+                status_code=409,
+                detail=f"{file.filename} has already been processed."
+            )
+
+        files.append((file.filename, await file.read()))
+
+    if not files:
         return {
-            "message": "ZIP processed successfully.",
-            "processed": current_session.status.processed,
-            "results": [
-                r.model_dump(exclude={"cv_text"})
-                for r in current_session.results
-            ]
+            "message": "No new resumes to process.",
+            "total": 0,
+            "skipped": skipped
         }
 
-    if file.filename in current_session.processed_files:
+    status = current_session.status
+    status.total = len(files)
+    status.processed = 0
+    status.failed = 0
+    status.error = ""
+    status.processing = True
 
-        raise HTTPException(
-            status_code=409,
-            detail=f"{file.filename} has already been processed."
-        )
+    generation = current_session.generation
 
-    pdf_bytes = await file.read()
+    async def run_batch():
+        await process_batch(files, generation)
+        await sync_session_to_database(current_session.email)
 
-    current_session.status.total = 1
-    current_session.status.processed = 0
+    # Return immediately; the leaderboard fills in live as each resume is
+    # graded (the frontend polls /status and /results).
+    background_tasks.add_task(run_batch)
 
-    await process_cv(
-        file.filename,
-        pdf_bytes
-    )
-    background_tasks.add_task(sync_session_to_database, current_session.email)
     return {
-        "message": "Resume processed successfully.",
-        "results": [
-            r.model_dump(exclude={"cv_text"})
-            for r in current_session.results
-        ]
+        "message": "Processing started.",
+        "total": len(files),
+        "skipped": skipped
     }
 
 
@@ -365,6 +375,12 @@ async def add_or_change_criterion(
     nothing is modified.
     """
 
+    if current_session.status.processing:
+        raise HTTPException(
+            status_code=409,
+            detail="Resumes are still being processed. Try again when they finish."
+        )
+
     criterion = request.criterion.strip()
 
     if not criterion:
@@ -412,7 +428,7 @@ async def add_or_change_criterion(
 
         async with semaphore:
 
-            for attempt in range(3):
+            for attempt in range(2):
 
                 try:
                     return await asyncio.to_thread(
@@ -420,20 +436,25 @@ async def add_or_change_criterion(
                         result.cv_text,
                         criterion
                     )
+                except DailyQuotaExceeded:
+                    raise
                 except Exception as exc:
                     logging.warning(
                         "Scoring %s failed (attempt %d): %s",
                         result.cv_name, attempt + 1, exc
                     )
-                    await asyncio.sleep(2 * (attempt + 1))
+                    await asyncio.sleep(3)
 
         return None
 
     results_snapshot = list(current_session.results)
 
-    new_scores = await asyncio.gather(
-        *[score_one(r) for r in results_snapshot]
-    )
+    try:
+        new_scores = await asyncio.gather(
+            *[score_one(r) for r in results_snapshot]
+        )
+    except DailyQuotaExceeded as exc:
+        raise HTTPException(status_code=429, detail=str(exc))
 
     failed = [
         r.cv_name for r, s in zip(results_snapshot, new_scores) if s is None
@@ -482,6 +503,12 @@ def remove_criterion(
 ):
     """Remove a criterion. No LLM calls: scores are simply dropped."""
 
+    if current_session.status.processing:
+        raise HTTPException(
+            status_code=409,
+            detail="Resumes are still being processed. Try again when they finish."
+        )
+
     if not (0 <= index < len(current_session.skills)):
         raise HTTPException(status_code=400, detail="Invalid criterion index.")
 
@@ -523,9 +550,9 @@ def reset(background_tasks : BackgroundTasks , user = Depends(get_current_user))
 
     current_session.processed_files.clear()
 
-    current_session.status.processed = 0
+    current_session.generation += 1          # stops any running batch
 
-    current_session.status.total = 0
+    current_session.status = ProcessingStatus()
     background_tasks.add_task(reset_database_session,current_session.email)
 
     return {

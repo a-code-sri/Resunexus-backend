@@ -40,8 +40,11 @@ class CriterionRequest(BaseModel):
 
 
 class ProcessingStatus(BaseModel):
-    processed: int = 0
-    total: int = 0
+    processed: int = 0      # resumes graded so far (successfully)
+    total: int = 0          # resumes in the current upload batch
+    failed: int = 0         # resumes that could not be read / graded
+    processing: bool = False
+    error: str = ""         # batch-level problem (e.g. daily Groq limit)
 
 
 class CurrentSession(BaseModel):
@@ -59,6 +62,10 @@ class CurrentSession(BaseModel):
     results: List[ResumeResult] = Field(default_factory=list)
 
     processed_files : Set[str] = Field(default_factory=set)
+
+    # Bumped on reset / new JD so a still-running background batch can tell
+    # that it is stale and must stop writing results.
+    generation: int = 0
     status: ProcessingStatus = Field(
         default_factory=ProcessingStatus
     )
