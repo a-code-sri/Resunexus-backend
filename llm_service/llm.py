@@ -36,7 +36,7 @@ async def extract_skills_from_jd(
         "Apart from these 8 skills there will be two additional skills.\n"
         "One of them is exactly : 'Bachelors/Masters degree from premier institute'.\n"
         "The other one is exactly: 'Work experience in premier company in decent job role'.\n"
-        "Finally, return exactly 10 unique skills in JSON format ONLY, with no extra text.\n"
+        "Finally, return exactly 10 unique skills in JSON-like format without performing any tool calling, with no extra text.\n"
         "Do make use of any tool calling for any of the tasks mentioned above."
     )
 
