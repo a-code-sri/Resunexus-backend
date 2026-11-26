@@ -31,6 +31,8 @@ from  session_service.current_session import current_session
 from  processing.pdf_utils import extract_text_from_document
 from  llm_service.llm import (
     extract_skills_from_jd,
+    lookup_jd_skills,
+    lookup_cached_score,
     score_cv_for_criterion,
 )
 from  llm_service.rate_limiter import DailyQuotaExceeded
@@ -112,9 +114,14 @@ async def upload_jd(
             detail="Unable to extract text from the uploaded JD."
         )
 
-    skills = await extract_skills_from_jd(
-        jd_text
-    )
+    # Same JD again (ignoring spacing/case) -> same criteria, straight from the cache
+    skills = lookup_jd_skills(jd_text)
+    jd_from_cache = skills is not None
+
+    if not jd_from_cache:
+        skills = await extract_skills_from_jd(
+            jd_text
+        )
 
     current_session.jd_name = file.filename
     current_session.skills = skills
@@ -130,7 +137,8 @@ async def upload_jd(
     return {
         "message": "JD uploaded successfully.",
         "jdName": file.filename,
-        "skills": skills
+        "skills": skills,
+        "cached": jd_from_cache
     }
 
 
@@ -167,8 +175,9 @@ async def upload_cv(
             detail="Resumes are still being processed. Please wait for them to finish."
         )
 
-    files = []      # (filename, bytes) that still need grading
-    skipped = 0     # already graded earlier in this session
+    # Duplicates are detected by CONTENT while grading (same file name
+    # does not mean same resume), so every uploaded file is queued.
+    files = []      # (filename, bytes)
 
     if filename.endswith(".zip"):
 
@@ -188,34 +197,23 @@ async def upload_cv(
                 if info.is_dir() or not (name.endswith(".pdf") or name.endswith(".docx")):
                     continue
 
-                if info.filename in current_session.processed_files:
-                    skipped += 1
-                    continue
-
                 files.append((info.filename, zf.read(info)))
 
     else:
-
-        if file.filename in current_session.processed_files:
-
-            raise HTTPException(
-                status_code=409,
-                detail=f"{file.filename} has already been processed."
-            )
 
         files.append((file.filename, await file.read()))
 
     if not files:
         return {
             "message": "No new resumes to process.",
-            "total": 0,
-            "skipped": skipped
+            "total": 0
         }
 
     status = current_session.status
     status.total = len(files)
     status.processed = 0
     status.failed = 0
+    status.skipped = 0
     status.error = ""
     status.processing = True
 
@@ -231,8 +229,7 @@ async def upload_cv(
 
     return {
         "message": "Processing started.",
-        "total": len(files),
-        "skipped": skipped
+        "total": len(files)
     }
 
 
@@ -422,6 +419,17 @@ async def add_or_change_criterion(
             )
         )
 
+    results_snapshot = list(current_session.results)
+
+    # 1) reuse scores we already have for (this resume's CONTENT, this criterion)
+    new_scores = [
+        lookup_cached_score(r.cv_text, criterion) for r in results_snapshot
+    ]
+
+    to_score = [i for i, s in enumerate(new_scores) if s is None]
+    reused = len(results_snapshot) - len(to_score)
+
+    # 2) ask Groq only for the resumes that have no cached score
     semaphore = asyncio.Semaphore(CRITERION_CONCURRENCY)
 
     async def score_one(result):
@@ -447,14 +455,15 @@ async def add_or_change_criterion(
 
         return None
 
-    results_snapshot = list(current_session.results)
-
     try:
-        new_scores = await asyncio.gather(
-            *[score_one(r) for r in results_snapshot]
+        fresh = await asyncio.gather(
+            *[score_one(results_snapshot[i]) for i in to_score]
         )
     except DailyQuotaExceeded as exc:
         raise HTTPException(status_code=429, detail=str(exc))
+
+    for i, value in zip(to_score, fresh):
+        new_scores[i] = value
 
     failed = [
         r.cv_name for r, s in zip(results_snapshot, new_scores) if s is None
@@ -487,6 +496,8 @@ async def add_or_change_criterion(
 
     return {
         "message": "Criterion evaluated successfully.",
+        "reused": reused,
+        "evaluated": len(to_score),
         "skills": current_session.skills,
         "rows": [
             r.model_dump(exclude={"cv_text"})

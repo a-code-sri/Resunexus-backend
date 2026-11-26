@@ -1,5 +1,6 @@
 from typing import List, Set
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
+from  processing.fingerprint import short_id
 
 
 class JDExtractionOutput(BaseModel):
@@ -28,9 +29,18 @@ class ResumeResult(BaseModel):
     cv_name: str
     scores: List[float]
     total_score: float
-    # Raw resume text, kept server-side so a single criterion can be
+    # Anonymised resume text, kept server-side so a single criterion can be
     # re-scored later without re-uploading. Never sent to the frontend.
     cv_text: str = ""
+    # Identity of the resume = fingerprint of its content (NOT its file name,
+    # which may be shared by different resumes). Filled in automatically.
+    cv_id: str = ""
+
+    @model_validator(mode="after")
+    def _fill_cv_id(self):
+        if not self.cv_id:
+            self.cv_id = short_id(self.cv_text, fallback=self.cv_name)
+        return self
 
 
 class CriterionRequest(BaseModel):
@@ -43,6 +53,7 @@ class ProcessingStatus(BaseModel):
     processed: int = 0      # resumes graded so far (successfully)
     total: int = 0          # resumes in the current upload batch
     failed: int = 0         # resumes that could not be read / graded
+    skipped: int = 0        # duplicates (same content already on the leaderboard)
     processing: bool = False
     error: str = ""         # batch-level problem (e.g. daily Groq limit)
 

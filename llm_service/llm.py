@@ -5,9 +5,16 @@ import re
 import time
 from typing import List, Tuple
 
-from  models.app_models import (
-    JDExtractionOutput,
-    CVScoreOutput,
+import logging
+import threading
+
+from  models.app_models import JDExtractionOutput
+from  processing.fingerprint import fingerprint
+from  llm_service.cache import (
+    jd_cache,
+    jd_key,
+    score_cache,
+    score_key,
 )
 from langchain_core.messages import (
     SystemMessage,
@@ -34,6 +41,11 @@ MODEL_NAME = os.getenv(
     "llama-3.3-70b-versatile"
 )
 
+# Bump a version whenever the matching prompt/rubric changes: cached results
+# made with the old prompt then simply stop matching.
+JD_PROMPT_VERSION = "jd-v1"
+SCORE_PROMPT_VERSION = "score-v2"
+
 MAX_ATTEMPTS = 5
 
 
@@ -42,7 +54,25 @@ def _estimate_tokens(*texts: str, output_tokens: int = 600) -> int:
     return int(sum(len(t) for t in texts) / 3.5) + output_tokens
 
 
-def _call_groq(invoke, estimated_tokens: int, model: str = None):
+def _cached_tokens(reply) -> int:
+    """Prompt tokens Groq served from its prompt cache for this reply (0 if unknown)."""
+
+    try:
+        usage = getattr(reply, "usage_metadata", None) or {}
+        n = (usage.get("input_token_details") or {}).get("cache_read")
+
+        if not n:
+            meta = getattr(reply, "response_metadata", None) or {}
+            details = (meta.get("token_usage") or {}).get("prompt_tokens_details") or {}
+            n = details.get("cached_tokens")
+
+        return int(n or 0)
+
+    except Exception:
+        return 0
+
+
+def _call_groq(invoke, estimated_tokens: int, model: str = None, validate=None):
     """
     Run one Groq call through the token-bucket rate limiter.
 
@@ -63,6 +93,9 @@ def _call_groq(invoke, estimated_tokens: int, model: str = None):
 
         try:
             result = invoke()
+
+            if validate is not None:
+                validate(result)   # e.g. unparsable reply -> retry like any other failure
 
         except Exception as exc:
 
@@ -90,14 +123,35 @@ def _call_groq(invoke, estimated_tokens: int, model: str = None):
         if isinstance(usage, dict) and usage.get("total_tokens"):
             limiter.reconcile(estimated_tokens, usage["total_tokens"])
 
+        # Groq does not count cached prompt tokens towards the rate limit,
+        # so give those back to the bucket.
+        cached = _cached_tokens(result)
+
+        if cached:
+            limiter.refund(cached)
+            logging.info("Groq prompt cache hit: %d prompt tokens reused", cached)
+
         return result
 
     raise last_error
 
 
+def lookup_jd_skills(jd_text: str):
+    """Criteria previously extracted from this exact JD (whitespace/case-insensitive), or None."""
+
+    hit = jd_cache.get(jd_key(JD_PROMPT_VERSION, MODEL_NAME, jd_text))
+
+    return list(hit) if hit is not None else None
+
+
 async def extract_skills_from_jd(
     jd_text: str,
 ) -> List[str]:
+
+    cached = lookup_jd_skills(jd_text)
+
+    if cached is not None:
+        return cached
 
     system_prompt = (
         "You analyze job descriptions and extract the 8 most important required skills.\n"
@@ -134,77 +188,28 @@ async def extract_skills_from_jd(
         _estimate_tokens(system_prompt, user_prompt, output_tokens=500),
     )
 
-    return result.skills
+    skills = list(result.skills)
 
-def score_cv_against_skills(
-    cv_text: str,
-    skills: List[str]
-) -> Tuple[List[float], float]:
+    jd_cache.set(jd_key(JD_PROMPT_VERSION, MODEL_NAME, jd_text), tuple(skills))
 
-    skills_text = "\n".join(
-
-        f"{i+1}. {s}"
-
-        for i, s in enumerate(skills)
-    )
-
-    system_prompt = (
-        "You are evaluating a candidate CV against a list of 10 required job skills.\n"
-        "For each skill, assign a score from 0 to 10 based on semantic relevance.\n"
-        "Consider synonyms, related tools and responsibilities.\n"
-        "For education-related skills, evaluate the degree and institution.\n"
-        "For company and work-experience skills, evaluate the employer, "
-        "job role, experience and responsibilities stated in the CV.\n"
-        "Return JSON only."
-    )
-
-    user_prompt = (
-        "Required skills:\n"
-        f"{skills_text}\n\n"
-        "CV full text:\n"
-        "```text\n"
-        f"{cv_text}\n"
-        "```\n"
-        "Return JSON only."
-    )
-
-    structured_llm = llm.with_structured_output(
-        CVScoreOutput
-    )
-
-    messages = [
-        SystemMessage(content=system_prompt),
-        HumanMessage(content=user_prompt)
-    ]
-
-    result = _call_groq(
-        lambda: structured_llm.invoke(messages),
-        _estimate_tokens(system_prompt, user_prompt, output_tokens=900),
-    )
-
-    scores = []
-
-    lookup = {
-
-        s.name: s.score
-
-        for s in result.skills
-    }
-
-    for skill in skills:
-
-        scores.append(
-
-            lookup.get(skill, 0.0)
-        )
-
-    return scores, result.total_score
+    return skills
 
 
 
 # ---------------------------------------------------------------------------
-# Single-criterion scoring (used when adding / changing a criterion)
+# CV scoring: one prompt layout, one cache, shared by both entry points
 # ---------------------------------------------------------------------------
+#
+# Prompt layout (matters for Groq's prompt caching, which only reuses an
+# identical *beginning* of the prompt):
+#
+#     [ system prompt - always identical ]
+#     [ "CV full text: ..." - identical for the same CV ]   <- cacheable prefix
+#     [ task: the criteria + output format - changes ]      <- always last
+#
+# Re-scoring the same CV for different/extra criteria therefore re-uses the
+# expensive part. Both entry points use exactly this layout (and no tool
+# definitions), so they can share the cached prefix with each other.
 
 # Optional: use a different model just for criterion re-scoring
 # (it then gets its own rate-limit bucket, since Groq limits are per model).
@@ -213,71 +218,223 @@ CRITERION_MODEL = os.getenv("GROQ_CRITERION_MODEL")
 # Very long CVs are truncated to keep token use predictable.
 MAX_CV_CHARS = int(os.getenv("GROQ_MAX_CV_CHARS", "12000"))
 
-_criterion_llm = (
-    ChatGroq(
-        model=CRITERION_MODEL,
-        api_key=os.getenv("GROQ_API_KEY"),
-        temperature=0,
-        max_retries=0,
+# Groq keeps a cached prompt prefix for about 2 hours without use. We only
+# *predict* cache hits for 100 minutes to stay safely inside that.
+PREFIX_CACHE_MINUTES = 100
+
+SCORING_SYSTEM_PROMPT = (
+    "You are an expert recruiter. You are given a candidate CV followed by a "
+    "numbered list of job criteria.\n"
+    "For each criterion, assign a score from 0 to 10 based on the semantic "
+    "relevance of the CV to it.\n"
+    "Consider synonyms, related tools and responsibilities.\n"
+    "For education-related criteria, evaluate the degree and institution.\n"
+    "For company and work-experience criteria, evaluate the employer, job "
+    "role, experience and responsibilities stated in the CV.\n"
+    "Contact details in the CV were replaced by XXX; ignore them.\n"
+    "Reply with JSON only."
+)
+
+_clients = {}
+_clients_lock = threading.Lock()
+
+
+def _scoring_llm(model: str):
+    """JSON-mode client for `model` (no tools, so every call shares one prompt prefix)."""
+
+    with _clients_lock:
+
+        if model not in _clients:
+
+            base = llm if model == MODEL_NAME else ChatGroq(
+                model=model,
+                api_key=os.getenv("GROQ_API_KEY"),
+                temperature=0,
+                max_retries=0,
+            )
+
+            _clients[model] = base.bind(response_format={"type": "json_object"})
+
+        return _clients[model]
+
+
+def _cv_block(cv_text: str) -> str:
+    return f"CV full text:\n```text\n{cv_text[:MAX_CV_CHARS]}\n```\n\n"
+
+
+def _task_text(criteria: List[str]) -> str:
+
+    numbered = "\n".join(f"{i + 1}. {c}" for i, c in enumerate(criteria))
+
+    return (
+        "Score the CV above on each of these criteria:\n"
+        f"{numbered}\n\n"
+        'Reply with JSON only, in exactly this form: {"scores": [<number 0-10 '
+        f"for criterion 1>, <number for criterion 2>, ...]}} with exactly "
+        f"{len(criteria)} number(s), in the same order."
     )
-    if CRITERION_MODEL
-    else llm
-).bind(response_format={"type": "json_object"})
 
 
-def _parse_score(text: str) -> float:
+def _parse_scores(text: str, n: int) -> List[float]:
+
+    data = None
 
     try:
         data = json.loads(text)
-        if isinstance(data, dict):
-            return float(data["score"])
-        return float(data)
     except Exception:
         pass
 
-    match = re.search(r"-?\d+(?:\.\d+)?", text or "")
+    values = None
 
-    if not match:
-        raise ValueError(f"No score found in model reply: {text!r}")
+    if isinstance(data, dict):
+        values = data.get("scores")
+    elif isinstance(data, list):
+        values = data
 
-    return float(match.group(0))
+    if isinstance(values, list):
+        values = [v.get("score") if isinstance(v, dict) else v for v in values]
+    else:
+        values = re.findall(r"-?\d+(?:\.\d+)?", text or "")
+
+    if len(values) != n:
+        raise ValueError(f"Expected {n} scores, got {len(values)}: {text!r}")
+
+    return [max(0.0, min(10.0, float(v))) for v in values]
+
+
+# fingerprint -> when we last sent this CV to a model (to predict Groq cache hits)
+_prefix_seen = {}
+_prefix_lock = threading.Lock()
+
+
+def _recently_sent(model: str, cv_hash: str) -> bool:
+
+    with _prefix_lock:
+        sent_at = _prefix_seen.get((model, cv_hash))
+
+    return sent_at is not None and time.time() - sent_at < PREFIX_CACHE_MINUTES * 60
+
+
+def _mark_sent(model: str, cv_hash: str) -> None:
+
+    with _prefix_lock:
+
+        if len(_prefix_seen) > 5000:
+            cutoff = time.time() - PREFIX_CACHE_MINUTES * 60
+            for k in [k for k, t in _prefix_seen.items() if t < cutoff]:
+                del _prefix_seen[k]
+
+        _prefix_seen[(model, cv_hash)] = time.time()
+
+
+def _score_with_groq(cv_text: str, cv_hash: str, criteria: List[str], model: str) -> List[float]:
+    """Ask Groq to score `criteria` (these are the ones NOT found in the cache)."""
+
+    cv_block = _cv_block(cv_text)
+    task = _task_text(criteria)
+    n = len(criteria)
+    out_tokens = 500 + 25 * n
+
+    messages = [
+        SystemMessage(content=SCORING_SYSTEM_PROMPT),
+        HumanMessage(content=cv_block + task),
+    ]
+
+    client = _scoring_llm(model)
+
+    # If this CV was sent to this model recently, Groq most likely has its
+    # prefix cached, so only the task part will be charged to the rate limit.
+    if _recently_sent(model, cv_hash):
+        estimate = _estimate_tokens(task, output_tokens=out_tokens)
+    else:
+        estimate = _estimate_tokens(
+            SCORING_SYSTEM_PROMPT, cv_block, task, output_tokens=out_tokens
+        )
+
+    reply = _call_groq(
+        lambda: client.invoke(messages),
+        estimate,
+        model=model,
+        validate=lambda r: _parse_scores(r.content, n),
+    )
+
+    _mark_sent(model, cv_hash)
+
+    return _parse_scores(reply.content, n)
+
+
+def lookup_cached_score(cv_text: str, criterion: str, model: str = None):
+    """Cached score for (this CV content, this criterion), or None."""
+
+    return score_cache.get(
+        score_key(
+            SCORE_PROMPT_VERSION,
+            model or CRITERION_MODEL or MODEL_NAME,
+            fingerprint(cv_text),
+            criterion,
+        )
+    )
+
+
+def score_cv_against_skills(
+    cv_text: str,
+    skills: List[str]
+) -> Tuple[List[float], float]:
+    """
+    Score a CV on all `skills`. Scores already in the cache (same CV content,
+    same criterion) are reused; only the missing ones are sent to Groq.
+    """
+
+    cv_hash = fingerprint(cv_text)
+    scores = [None] * len(skills)
+
+    for i, skill in enumerate(skills):
+        scores[i] = score_cache.get(
+            score_key(SCORE_PROMPT_VERSION, MODEL_NAME, cv_hash, skill)
+        )
+
+    missing = [i for i, sc in enumerate(scores) if sc is None]
+
+    if missing:
+
+        fresh = _score_with_groq(
+            cv_text, cv_hash, [skills[i] for i in missing], MODEL_NAME
+        )
+
+        for i, value in zip(missing, fresh):
+            scores[i] = value
+            score_cache.set(
+                score_key(SCORE_PROMPT_VERSION, MODEL_NAME, cv_hash, skills[i]),
+                value,
+            )
+
+    else:
+        logging.info("All %d criteria served from the score cache", len(skills))
+
+    total = sum(scores) / len(scores) if scores else 0.0
+
+    return scores, total
 
 
 def score_cv_for_criterion(
     cv_text: str,
     criterion: str
 ) -> float:
-    """Score one CV against ONE criterion (0-10)."""
+    """Score one CV against ONE criterion (0-10), using the cache when possible."""
 
-    system_prompt = (
-        "You are evaluating a candidate CV against ONE required job criterion.\n"
-        "Assign a score from 0 to 10 based on semantic relevance.\n"
-        "Consider synonyms, related tools and responsibilities.\n"
-        "For education-related criteria, evaluate the degree and institution.\n"
-        "For company and work-experience criteria, evaluate the employer, "
-        "job role, experience and responsibilities stated in the CV.\n"
-        'Reply with JSON only, in exactly this form: {"score": <number from 0 to 10>}'
+    model = CRITERION_MODEL or MODEL_NAME
+
+    cached = lookup_cached_score(cv_text, criterion, model)
+
+    if cached is not None:
+        return cached
+
+    cv_hash = fingerprint(cv_text)
+
+    value = _score_with_groq(cv_text, cv_hash, [criterion], model)[0]
+
+    score_cache.set(
+        score_key(SCORE_PROMPT_VERSION, model, cv_hash, criterion), value
     )
 
-    user_prompt = (
-        "Required criterion:\n"
-        f"{criterion}\n\n"
-        "CV full text:\n"
-        "```text\n"
-        f"{cv_text[:MAX_CV_CHARS]}\n"
-        "```\n"
-        'Reply with JSON only: {"score": <number from 0 to 10>}'
-    )
-
-    messages = [
-        SystemMessage(content=system_prompt),
-        HumanMessage(content=user_prompt),
-    ]
-
-    reply = _call_groq(
-        lambda: _criterion_llm.invoke(messages),
-        _estimate_tokens(system_prompt, user_prompt),
-        model=CRITERION_MODEL or MODEL_NAME,
-    )
-
-    return max(0.0, min(10.0, _parse_score(reply.content)))
+    return value

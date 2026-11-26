@@ -119,6 +119,10 @@ class RateLimiter:
         elif actual > estimated:
             self.tokens.charge(actual - estimated)
 
+    def refund(self, tokens):
+        """Give back tokens that Groq did not count (e.g. cached prompt tokens)."""
+        self.tokens.refund(tokens)
+
     def penalize(self, seconds, kind="tokens"):
         (self.requests if kind == "requests" else self.tokens).penalize(seconds)
 
