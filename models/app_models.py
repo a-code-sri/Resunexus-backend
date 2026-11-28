@@ -43,6 +43,17 @@ class ResumeResult(BaseModel):
         return self
 
 
+class ChatMessage(BaseModel):
+    role: str          # "user" | "assistant"
+    content: str
+
+
+class ChatRequest(BaseModel):
+    message: str
+    history: List[ChatMessage] = Field(default_factory=list)   # last exchanges, oldest first
+    weights: List[float] | None = None                         # the weights currently set in the UI
+
+
 class CriterionRequest(BaseModel):
     criterion: str
     # None -> add a new criterion; int -> change the criterion at that index
@@ -67,6 +78,9 @@ class CurrentSession(BaseModel):
 
 
     jd_name: str = ""
+
+    # extracted JD text: used for the JD viewer and the chatbot
+    jd_text: str = ""
 
     skills: List[str] = Field(default_factory=list)
 

@@ -14,6 +14,8 @@ class UserSessionDB(BaseModel):
 
     jd_name: str = ""
 
+    jd_text: str = ""
+
     skills: List[str] = Field(default_factory=list)
 
     results: List[ResumeResultDB] = Field(default_factory=list)

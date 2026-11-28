@@ -32,3 +32,8 @@ def short_id(text: str, fallback: str = "") -> str:
     """16-hex-char id (64 bits) used for UI keys; falls back to `fallback` if no text."""
     source = text if normalize_text(text) else fallback
     return fingerprint(source)[:16]
+
+
+def jd_doc_id(jd_text: str) -> str:
+    """Id of a JD's vectors. Ignores spacing AND capitalisation, like the JD criteria cache."""
+    return "jd:" + short_id((jd_text or "").casefold())

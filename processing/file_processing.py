@@ -5,6 +5,8 @@ import os
 from  processing.pdf_utils import extract_text_from_document
 from  processing.privacy import redact_pii
 from  processing.fingerprint import short_id
+from  processing.file_store import file_store
+from  rag.service import index_document_async
 from  llm_service.llm import score_cv_against_skills
 from  llm_service.rate_limiter import DailyQuotaExceeded
 from  session_service.current_session import current_session
@@ -78,6 +80,12 @@ async def process_cv(filename: str, file_bytes: bytes, generation: int):
     # appended as soon as it is graded -> visible to the live leaderboard
     current_session.results.append(result)
     current_session.processed_files.add(result.cv_name)
+
+    # Original file (for preview/download) and chatbot vectors. Both are
+    # off the critical path: the vectors are built by a background worker
+    # (already-indexed content is reused, not embedded again).
+    file_store.put(result.cv_id, result.cv_name, file_bytes)
+    index_document_async(result.cv_id, "cv", result.cv_name, cv_text)
     current_session.status.processed += 1
 
     return result

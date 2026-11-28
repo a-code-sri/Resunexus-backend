@@ -139,6 +139,13 @@ async def logout():
 
     current_session.jd_name = ""
 
+    current_session.jd_text = ""
+
+    from processing.file_store import file_store
+    from rag.service import store as vector_store
+    file_store.clear()
+    vector_store.clear()
+
     current_session.skills.clear()
 
     current_session.results.clear()

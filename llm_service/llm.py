@@ -438,3 +438,30 @@ def score_cv_for_criterion(
     )
 
     return value
+
+
+
+# ---------------------------------------------------------------------------
+# Chatbot completion (plain text answer, same rate limiter as grading)
+# ---------------------------------------------------------------------------
+
+CHAT_MAX_TOKENS = int(os.getenv("CHAT_MAX_TOKENS", "900"))
+
+
+def chat_complete(system_prompt: str, user_prompt: str) -> str:
+
+    messages = [
+        SystemMessage(content=system_prompt),
+        HumanMessage(content=user_prompt),
+    ]
+
+    client = llm.bind(max_tokens=CHAT_MAX_TOKENS)
+
+    reply = _call_groq(
+        lambda: client.invoke(messages),
+        _estimate_tokens(system_prompt, user_prompt, output_tokens=CHAT_MAX_TOKENS // 2),
+        validate=lambda r: (_ for _ in ()).throw(ValueError("empty reply"))
+        if not str(r.content).strip() else None,
+    )
+
+    return str(reply.content).strip()

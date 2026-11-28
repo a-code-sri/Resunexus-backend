@@ -15,6 +15,8 @@ async def sync_session_to_database(
 
         jd_name=current_session.jd_name,
 
+        jd_text=current_session.jd_text,
+
         skills=list(current_session.skills),
 
         results=[
@@ -61,6 +63,8 @@ async def load_session_from_database(
 
         current_session.jd_name = ""
 
+        current_session.jd_text = ""
+
         current_session.skills.clear()
 
         current_session.results.clear()
@@ -74,6 +78,8 @@ async def load_session_from_database(
         return
 
     current_session.jd_name = session.jd_name
+
+    current_session.jd_text = session.jd_text
 
     current_session.skills = list(session.skills)
 
