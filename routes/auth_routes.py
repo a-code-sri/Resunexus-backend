@@ -20,7 +20,7 @@ from  database_service.authentication.auth import (
 )
 
 from  database_service.session_sync import (
-    load_session_from_database
+    load_session
 )
 
 from  session_service.current_session import current_session
@@ -108,7 +108,7 @@ async def login(
 
     current_session.email = user["email"]
 
-    await load_session_from_database(
+    await load_session(
         user["email"]
     )
 

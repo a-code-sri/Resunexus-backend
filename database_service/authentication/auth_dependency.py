@@ -10,9 +10,11 @@ from fastapi.security import (
 
 from database_service.authentication.auth import verify_token
 
-from  session_service.current_session import current_session
+from session_service.session_manager import sessions
 
 security = HTTPBearer()
+
+
 async def get_current_user(
 
     credentials: HTTPAuthorizationCredentials = Depends(
@@ -32,10 +34,10 @@ async def get_current_user(
             detail="Invalid or expired token."
         )
 
-    current_session.user_id = payload["sub"]
-
-    current_session.email = payload["email"]
-
-    current_session.authenticated = True
-
     return payload
+
+
+async def get_user_session(user = Depends(get_current_user)):
+    """The calling user's OWN session (never shared with another user)."""
+
+    return await sessions.get(user["sub"], user.get("email", ""))

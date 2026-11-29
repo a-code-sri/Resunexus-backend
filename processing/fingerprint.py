@@ -37,3 +37,8 @@ def short_id(text: str, fallback: str = "") -> str:
 def jd_doc_id(jd_text: str) -> str:
     """Id of a JD's vectors. Ignores spacing AND capitalisation, like the JD criteria cache."""
     return "jd:" + short_id((jd_text or "").casefold())
+
+
+def scoped_id(user_id: str, doc_id: str) -> str:
+    """Namespaces an id by user, so one user's files/vectors never mix with another's."""
+    return f"{user_id}|{doc_id}"
