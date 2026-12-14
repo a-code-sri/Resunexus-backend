@@ -247,6 +247,30 @@ async def main():
         assert left and all("text" not in j and j["expires_at"] for j in left)
         print("OK  finished jobs dropped their text and have an expiry (TTL)")
 
+        # ===== pause / resume the scan: nothing reaches the LLM while paused; other users carry on; survives a restart
+        await jd(ca, b"jd for pause test", "pz.pdf")
+        FakeGroq.delay = 0.3
+        await cvs(ca, {f"pz{i}.pdf": f"Pause{i}\nx" for i in range(6)})
+        await asyncio.sleep(0.5)
+        r = await ca.post("/scan/pause"); assert r.status_code == 200 and r.json()["paused"] is True
+        await asyncio.sleep(0.8)                                              # the resume already in flight may finish
+        calls = len(FakeGroq.scoring); done = (await status(ca))["processed"]
+        await asyncio.sleep(1.2)
+        st = await status(ca)
+        assert len(FakeGroq.scoring) == calls and st["processed"] == done < 6, (calls, len(FakeGroq.scoring), st)   # no Groq calls while paused
+        assert st["processing"] and st["user_paused"], st
+        assert (await ca.get("/queue")).json()["on_hold"] >= 1
+        await jd(cb, b"jd for B during A's pause", "pbp.pdf"); await cvs(cb, {"b_p.pdf": "BeePause\nx"})
+        assert (await wait_done(cb))["processed"] == 1                        # B is not affected by A's pause
+        sessions._sessions.clear()                                            # server restart while paused
+        st = await status(ca); assert st["processing"] and st["user_paused"], st
+        await asyncio.sleep(0.5); assert len(FakeGroq.scoring) <= calls + 1   # (B's resume only) - still nothing for A
+        r = await ca.post("/scan/resume"); assert r.json()["paused"] is False
+        st = await wait_done(ca); assert st["processed"] == 6 and st["user_paused"] is False, st
+        assert (await ca.post("/scan/pause")).status_code == 409              # nothing running any more
+        FakeGroq.delay = 0.05
+        print("OK  pause: no LLM calls while paused, other user unaffected, survives a restart, resume finishes all 6")
+
         for c in (ca, cb): await c.aclose()
 
 asyncio.run(main())

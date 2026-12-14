@@ -131,6 +131,10 @@ class QueueWorker:
             await queue.discard(job)
             return
 
+        if session.status.user_paused:                # claimed an instant before the user pressed "Pause scan"
+            await queue.hold(job)
+            return
+
         if job["attempts"] > job["max_attempts"]:     # taken over after crashes too many times
             if await queue.fail(job, "Too many attempts", 0) == "dead":
                 session.status.failed += 1
@@ -210,6 +214,7 @@ class QueueWorker:
             return
 
         s.processing = False                       # first, so no second caller repeats this
+        s.user_paused = False
 
         uid = session.user_id
         keep = {r.cv_id for r in session.results}

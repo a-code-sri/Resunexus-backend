@@ -47,8 +47,21 @@ def utcnow():
 class JobQueue(ABC):
 
     @abstractmethod
-    async def enqueue(self, jobs: list) -> int:
-        """Add jobs (dicts with user_id, email, batch_id, cv_id, name, text, skills). Returns how many were new."""
+    async def enqueue(self, jobs: list, paused: bool = False) -> int:
+        """Add jobs (dicts with user_id, email, batch_id, cv_id, name, text, skills). Returns how many were new.
+        paused=True adds them on hold (the user paused the scan)."""
+
+    @abstractmethod
+    async def pause_user(self, user_id: str, batch_id: str) -> int:
+        """Put this user's waiting jobs on hold: nothing of theirs reaches the LLM until resumed."""
+
+    @abstractmethod
+    async def resume_user(self, user_id: str, batch_id: str) -> int:
+        """Release this user's held jobs back into the queue."""
+
+    @abstractmethod
+    async def hold(self, job: dict) -> None:
+        """Put a job this worker just claimed on hold (it was claimed an instant before the user paused)."""
 
     @abstractmethod
     async def claim(self, worker_id: str):
@@ -92,7 +105,7 @@ class MongoJobQueue(JobQueue):
     def col(self):
         return self._col if self._col is not None else database.jobs_collection
 
-    async def enqueue(self, jobs):
+    async def enqueue(self, jobs, paused=False):
 
         if not jobs:
             return 0
@@ -113,7 +126,7 @@ class MongoJobQueue(JobQueue):
                 "name": j["name"],
                 "text": j["text"],
                 "skills": list(j["skills"]),
-                "status": "queued",
+                "status": "paused" if paused else "queued",
                 "attempts": 0,
                 "max_attempts": j.get("max_attempts", MAX_ATTEMPTS),
                 "slot": base + i,
@@ -223,6 +236,34 @@ class MongoJobQueue(JobQueue):
 
         await self.col.delete_one({"_id": job["_id"]})
 
+    async def pause_user(self, user_id, batch_id):
+
+        result = await self.col.update_many(
+            {"user_id": user_id, "batch_id": batch_id, "status": "queued"},
+            {"$set": {"status": "paused"}},
+        )
+
+        return result.modified_count
+
+    async def resume_user(self, user_id, batch_id):
+
+        result = await self.col.update_many(
+            {"user_id": user_id, "batch_id": batch_id, "status": "paused"},
+            {"$set": {"status": "queued", "not_before": utcnow()}},
+        )
+
+        return result.modified_count
+
+    async def hold(self, job):
+
+        await self.col.update_one(
+            {"_id": job["_id"], "status": "running"},
+            {
+                "$set": {"status": "paused", "lease_until": None},
+                "$inc": {"attempts": -1},           # this try never happened
+            },
+        )
+
     async def summary(self, user_id, batch_id):
 
         counts = {}
@@ -247,7 +288,7 @@ class MongoJobQueue(JobQueue):
     async def has_active(self, user_id):
 
         return await self.col.count_documents(
-            {"user_id": user_id, "status": {"$in": ["queued", "running"]}},
+            {"user_id": user_id, "status": {"$in": ["queued", "running", "paused"]}},
             limit=1,
         ) > 0
 

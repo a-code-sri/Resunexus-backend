@@ -81,6 +81,28 @@ async def test_cancel_and_isolation_between_users():
     assert await q.has_active("u2") and not await q.has_active("u1")
     assert await q.cancel_batch("u2") == 2
 
+async def test_pause_holds_one_users_jobs_and_resume_releases_them():
+    q = new_queue()
+    await q.enqueue(jobs("u1", "b1", 3)); await q.enqueue(jobs("u2", "b2", 2))
+    assert await q.pause_user("u1", "b1") == 3
+    claimed = [(await q.claim("w")) for _ in range(5)]
+    assert [c["user_id"] for c in claimed if c] == ["u2", "u2"]                  # only the other user's jobs are served
+    assert await q.claim("w") is None and await q.summary("u1", "b1") == {"paused": 3}
+    assert await q.has_active("u1")                                              # paused jobs still count as work in progress
+    assert await q.resume_user("u1", "b1") == 3
+    assert {(await q.claim("w"))["user_id"] for _ in range(3)} == {"u1"}
+
+async def test_jobs_added_while_paused_wait_and_a_just_claimed_job_can_be_held():
+    q = new_queue()
+    assert await q.enqueue(jobs("u1", "b1", 2), paused=True) == 2
+    assert await q.claim("w") is None and await q.summary("u1", "b1") == {"paused": 2}
+    await q.resume_user("u1", "b1")
+    job = await q.claim("w"); assert job["attempts"] == 1
+    await q.hold(job)                                                            # claimed an instant before the user paused
+    assert await q.summary("u1", "b1") == {"paused": 1, "queued": 1}
+    await q.resume_user("u1", "b1")
+    again = await q.claim("w"); assert again["_id"] == job["_id"] and again["attempts"] == 1   # the held try did not count
+
 if __name__ == "__main__":
     for n, f in list(globals().items()):
         if n.startswith("test_"): asyncio.run(f()); print("OK ", n)

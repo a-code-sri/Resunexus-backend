@@ -245,6 +245,7 @@ async def upload_cv(
     status.failed = 0
     status.skipped = 0
     status.error = ""
+    status.user_paused = False
     status.processing = True
     session.ingest_done = False
 
@@ -274,6 +275,35 @@ def get_status(user = Depends(get_current_user),
     return data
 
 
+@app.post("/scan/pause")
+async def pause_scan(user = Depends(get_current_user),
+    session = Depends(get_user_session)
+):
+    """Pause the running scan: no more resumes are sent to the LLM until it is resumed.
+    The resume that is already being graded still finishes."""
+
+    if not session.status.processing:
+        raise HTTPException(status_code=409, detail="There is no scan in progress.")
+
+    session.status.user_paused = True               # first, so nothing new is picked up
+    held = await queue_jobs.job_queue.pause_user(session.user_id, session.batch_id)
+
+    return {"paused": True, "held": held}
+
+
+@app.post("/scan/resume")
+async def resume_scan(user = Depends(get_current_user),
+    session = Depends(get_user_session)
+):
+    """Continue a paused scan."""
+
+    session.status.user_paused = False
+    released = await queue_jobs.job_queue.resume_user(session.user_id, session.batch_id)
+    worker.wake()
+
+    return {"paused": False, "released": released}
+
+
 @app.get("/queue")
 async def queue_status(user = Depends(get_current_user),
     session = Depends(get_user_session)
@@ -287,6 +317,7 @@ async def queue_status(user = Depends(get_current_user),
         "running": counts.get("running", 0),
         "done": counts.get("done", 0),
         "failed": counts.get("dead", 0),
+        "on_hold": counts.get("paused", 0),   # jobs held because the user paused the scan
         "grading": pipeline.snapshot(),      # how many resumes were graded locally / how many tokens were saved
         "paused": worker.is_paused(),
         "pause_reason": worker.pause_reason if worker.is_paused() else "",

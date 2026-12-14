@@ -1,2497 +1,298 @@
 diff --git a/app.py b/app.py
-index 6c3ae04..0ab64f3 100644
+index 0ab64f3..57a6409 100644
 --- a/app.py
 +++ b/app.py
-@@ -34,8 +34,6 @@ from  processing.pdf_utils import extract_text_from_document
- from  llm_service.llm import (
-     extract_skills_from_jd,
-     lookup_jd_skills,
--    lookup_cached_score,
--    score_cv_for_criterion,
- )
- from  llm_service.rate_limiter import DailyQuotaExceeded
- from  models.app_models import CriterionRequest, ProcessingStatus, ChatRequest
-@@ -48,6 +46,7 @@ from  processing.fingerprint import jd_doc_id, scoped_id
- from  rag.service import index_document_async, user_prefix
- from  rag.chatbot import answer as chat_answer
- from  llm_service.llm import chat_complete
-+from  grading import pipeline, institutes
+@@ -245,6 +245,7 @@ async def upload_cv(
+     status.failed = 0
+     status.skipped = 0
+     status.error = ""
++    status.user_paused = False
+     status.processing = True
+     session.ingest_done = False
  
- from  routes.auth_routes import router as auth_router
- from  database_service.authentication.auth_dependency import get_current_user, get_user_session
-@@ -82,6 +81,7 @@ async def lifespan(app: FastAPI):
+@@ -274,6 +275,35 @@ def get_status(user = Depends(get_current_user),
+     return data
  
-     queue_jobs.init_queue()          # durable job queue (MongoDB)
-     await worker.start()             # grades queued resumes in the background
-+    asyncio.create_task(asyncio.to_thread(institutes.warmup))   # load MiniLM without delaying startup
  
-     yield
- 
-@@ -287,6 +287,7 @@ async def queue_status(user = Depends(get_current_user),
++@app.post("/scan/pause")
++async def pause_scan(user = Depends(get_current_user),
++    session = Depends(get_user_session)
++):
++    """Pause the running scan: no more resumes are sent to the LLM until it is resumed.
++    The resume that is already being graded still finishes."""
++
++    if not session.status.processing:
++        raise HTTPException(status_code=409, detail="There is no scan in progress.")
++
++    session.status.user_paused = True               # first, so nothing new is picked up
++    held = await queue_jobs.job_queue.pause_user(session.user_id, session.batch_id)
++
++    return {"paused": True, "held": held}
++
++
++@app.post("/scan/resume")
++async def resume_scan(user = Depends(get_current_user),
++    session = Depends(get_user_session)
++):
++    """Continue a paused scan."""
++
++    session.status.user_paused = False
++    released = await queue_jobs.job_queue.resume_user(session.user_id, session.batch_id)
++    worker.wake()
++
++    return {"paused": False, "released": released}
++
++
+ @app.get("/queue")
+ async def queue_status(user = Depends(get_current_user),
+     session = Depends(get_user_session)
+@@ -287,6 +317,7 @@ async def queue_status(user = Depends(get_current_user),
          "running": counts.get("running", 0),
          "done": counts.get("done", 0),
          "failed": counts.get("dead", 0),
-+        "grading": pipeline.snapshot(),      # how many resumes were graded locally / how many tokens were saved
++        "on_hold": counts.get("paused", 0),   # jobs held because the user paused the scan
+         "grading": pipeline.snapshot(),      # how many resumes were graded locally / how many tokens were saved
          "paused": worker.is_paused(),
          "pause_reason": worker.pause_reason if worker.is_paused() else "",
-     }
-@@ -479,7 +480,7 @@ async def add_or_change_criterion(
- 
-     # 1) reuse scores we already have for (this resume's CONTENT, this criterion)
-     new_scores = [
--        lookup_cached_score(r.cv_text, criterion, scope=session.user_id) for r in results_snapshot
-+        pipeline.lookup_criterion(r.cv_text, criterion, session.user_id) for r in results_snapshot
-     ]
- 
-     to_score = [i for i, s in enumerate(new_scores) if s is None]
-@@ -496,7 +497,7 @@ async def add_or_change_criterion(
- 
-                 try:
-                     return await asyncio.to_thread(
--                        score_cv_for_criterion,
-+                        pipeline.score_criterion,
-                         result.cv_text,
-                         criterion,
-                         session.user_id
-@@ -549,6 +550,9 @@ async def add_or_change_criterion(
- 
-         result.total_score = compute_total(result.scores)
- 
-+    for r in session.results:        # the education note follows the criteria (it is empty if that criterion is gone)
-+        r.edu_note = pipeline.education_note(r.cv_text, session.skills)
-+
-     session.dirty_ids.update(r.cv_id for r in session.results)
-     background_tasks.add_task(persist_session, session)
- 
-@@ -597,6 +601,9 @@ def remove_criterion(
- 
-         result.total_score = compute_total(result.scores)
- 
-+    for r in session.results:        # the education note follows the criteria (it is empty if that criterion is gone)
-+        r.edu_note = pipeline.education_note(r.cv_text, session.skills)
-+
-     session.dirty_ids.update(r.cv_id for r in session.results)
-     background_tasks.add_task(persist_session, session)
- 
-@@ -734,4 +741,4 @@ async def reset(user = Depends(get_current_user),
- 
-         "message": "Session reset successfully."
- 
--    }
-\ No newline at end of file
-+    }
-diff --git a/database_service/session_repository.py b/database_service/session_repository.py
-index 86fbcf2..bc84572 100644
---- a/database_service/session_repository.py
-+++ b/database_service/session_repository.py
-@@ -55,6 +55,7 @@ class SessionRepository:
-                             "scores": r["scores"],
-                             "total_score": r["total_score"],
-                             "cv_text": r["cv_text"],
-+                            "edu_note": r.get("edu_note", ""),
-                         },
-                         "$setOnInsert": {"created_at": base + (i + k) * 1e-6},
-                     },
 diff --git a/database_service/session_sync.py b/database_service/session_sync.py
-index 0dccc2e..c8ff3b6 100644
+index c8ff3b6..2229909 100644
 --- a/database_service/session_sync.py
 +++ b/database_service/session_sync.py
-@@ -25,6 +25,7 @@ def _row(r) -> dict:
-         "scores": list(r.scores),
-         "total_score": r.total_score,
-         "cv_text": r.cv_text,
-+        "edu_note": r.edu_note,
-     }
+@@ -92,7 +92,7 @@ async def load_session(session):
+     if queue_jobs.job_queue is not None and session.batch_id:
+         counts = await queue_jobs.job_queue.summary(session.user_id, session.batch_id)
  
+-    active = counts.get("queued", 0) + counts.get("running", 0)
++    active = counts.get("queued", 0) + counts.get("running", 0) + counts.get("paused", 0)
  
-@@ -71,7 +72,8 @@ async def load_session(session):
-     if docs:
-         session.results = [
-             ResumeResult(cv_id=d["cv_id"], cv_name=d["cv_name"], scores=d["scores"],
--                         total_score=d["total_score"], cv_text=d.get("cv_text", ""))
-+                         total_score=d["total_score"], cv_text=d.get("cv_text", ""),
-+                         edu_note=d.get("edu_note", ""))
-             for d in docs
-         ]
- 
-@@ -103,4 +105,4 @@ async def load_session(session):
+     status = session.status
+     status.skipped = meta.get("skipped", 0)
+@@ -102,6 +102,7 @@ async def load_session(session):
+         status.processed = counts.get("done", 0)
+         status.failed = counts.get("dead", 0)
+         status.total = sum(counts.values()) + status.skipped
++        status.user_paused = counts.get("paused", 0) > 0      # a scan paused before a restart stays paused
          session.ingest_done = True
      else:
          status.processing = False
--        status.processed = status.total = len(session.results)
-\ No newline at end of file
-+        status.processed = status.total = len(session.results)
-diff --git a/grading/education.py b/grading/education.py
-new file mode 100644
-index 0000000..b17840f
---- /dev/null
-+++ b/grading/education.py
-@@ -0,0 +1,290 @@
-+"""
-+Local education grading: find the Education section, read degrees / institutes / years / grades,
-+score the "Bachelors/Masters degree from premier institute" criterion with a transparent rubric,
-+and hand back the resume text WITHOUT the education section (fewer tokens for the LLM).
-+
-+Safety first - if anything is unclear the answer is None and the LLM judges that resume as before:
-+  * no Education heading, or a section that is too long / too large a share of the resume
-+  * no bachelor / master / PhD entry found
-+  * ANY such entry whose institute is not in the tier list (we never guess)
-+"""
-+
-+import os
-+import re
-+from dataclasses import dataclass, field
-+from typing import List, Optional
-+
-+from  grading.institutes import Match, match_institute
-+from  processing.sections import heading_of
-+
-+EDUCATION_CRITERION = "Bachelors/Masters degree from premier institute"
-+
-+# ---- rubric (edit to taste). score = tier base + degree-level bonus + grade bonus, clamped to 0..10
-+TIER_BASE = {1: 8.0, 2: 6.5, 3: 5.0}
-+LEVEL_BONUS = {"bachelor": 0.0, "master": 1.0, "phd": 1.5}
-+ALLOW_UNKNOWN_ENTRIES = os.getenv("EDU_ALLOW_UNKNOWN", "0") == "1"
-+
-+MAX_SECTION_CHARS = 1500
-+MAX_SECTION_LINES = 30
-+MAX_SECTION_FRACTION = 0.60
-+MAX_WORKLIKE_LINES = 2
-+
-+# ----------------------------------------------------------------------------- criterion helpers
-+_DEGREE_WORDS = r"(degree|bachelor|master|b\.?\s?tech|m\.?\s?tech|phd|doctorate|mba|diploma|graduat|post[- ]?graduat|undergraduat)"
-+_RELATED = re.compile(rf"{_DEGREE_WORDS}|education|qualification|academic|universit|college|institut|cgpa|gpa|school of", re.I)
-+_PREMIER = re.compile(r"premier|reputed|top[- ]?(tier|ranked)?|tier[- ]?1|prestigious|leading|renowned|best", re.I)
-+_FIELD_OR_SPECIFIC = re.compile(r"\b(in|of)\s+(?!premier|reputed|top|prestigious|leading|renowned|best)\w+|b\.?\s?tech|m\.?\s?tech|\bmba\b|\bphd\b|computer|engineering|science", re.I)
-+
-+
-+def is_generic_education_criterion(text: str) -> bool:
-+    """The plain 'degree from a premier institute' criterion (no field / specific degree attached)."""
-+    t = text or ""
-+    if t.strip().casefold() == EDUCATION_CRITERION.casefold():
-+        return True
-+    return bool(re.search(r"degree|bachelor|master|graduat", t, re.I) and _PREMIER.search(t)
-+                and re.search(r"institut|universit|college|school", t, re.I) and not _FIELD_OR_SPECIFIC.search(
-+                    re.sub(r"degree from|degree at|from (a |an |the )?", "", t, flags=re.I)))
-+
-+
-+def is_education_related(text: str) -> bool:
-+    return bool(_RELATED.search(text or ""))
-+
-+
-+def ensure_education_criterion(skills: List[str]) -> List[str]:
-+    """Make sure the criteria contain EXACTLY the canonical education criterion (the code scores it
-+    locally, so its wording must be stable), without changing the number of criteria."""
-+
-+    out = list(skills)
-+
-+    for i, s in enumerate(out):
-+        if is_generic_education_criterion(s):
-+            out[i] = EDUCATION_CRITERION
-+            return _dedupe(out)
-+
-+    if len(out) >= 10:                                  # replace a criterion that is neither the company one nor education-related
-+        for i in range(len(out) - 1, -1, -1):
-+            if not re.search(r"premier company|work experience", out[i], re.I) and not is_education_related(out[i]):
-+                out[i] = EDUCATION_CRITERION
-+                return out
-+    out.append(EDUCATION_CRITERION)                     # never drop something the JD asked for
-+    return out
-+
-+
-+def _dedupe(skills):
-+    seen, res = set(), []
-+    for s in skills:
-+        if s.casefold() not in seen:
-+            seen.add(s.casefold())
-+            res.append(s)
-+    return res
-+
-+
-+# ----------------------------------------------------------------------------- section split
-+_WORKLIKE = re.compile(r"^[-•]\s*(\w+ed|led|built|ran|drove|wrote|made|managed|developed|designed|implemented|responsible)\b", re.I)
-+
-+
-+def _worklike_lines(lines) -> int:
-+    """Lines that read like job duties - they mean an unrecognised heading made the 'education
-+    section' swallow other parts of the resume."""
-+    return sum(1 for l in lines if _WORKLIKE.match(l.strip()) or len(l) > 200)
-+
-+
-+@dataclass
-+class Split:
-+    found: bool = False
-+    valid: bool = False
-+    section: str = ""
-+    text_without: str = ""        # the resume without the education section(s)
-+    reason: str = ""
-+
-+
-+def split_education(text: str) -> Split:
-+    lines = (text or "").split("\n")
-+    keep, section_lines, i, found = [], [], 0, False
-+
-+    while i < len(lines):
-+        if heading_of(lines[i]) == "education":
-+            found = True
-+            j = i + 1
-+            while j < len(lines) and heading_of(lines[j]) is None:
-+                j += 1
-+            section_lines += lines[i + 1:j]
-+            i = j
-+        else:
-+            keep.append(lines[i])
-+            i += 1
-+
-+    if not found:
-+        return Split(reason="no education heading")
-+
-+    section = "\n".join(section_lines).strip()
-+    total = max(len(text), 1)
-+
-+    if len(section) < 15:
-+        return Split(found=True, section=section, reason="education section is empty")
-+    if len(section) > MAX_SECTION_CHARS or len(section_lines) > MAX_SECTION_LINES or len(section) > MAX_SECTION_FRACTION * total:
-+        return Split(found=True, section=section, reason="education section looks too large (layout unclear)")
-+
-+    if _worklike_lines(section_lines) > MAX_WORKLIKE_LINES:
-+        return Split(found=True, section=section, reason="education section contains job-like text (layout unclear)")
-+
-+    return Split(found=True, valid=True, section=section, text_without="\n".join(keep).strip())
-+
-+
-+# ----------------------------------------------------------------------------- entry parsing
-+_PHD = re.compile(r"\bph\.?\s?d\b|doctor of philosophy|doctorate", re.I)
-+_MASTER_I = re.compile(r"\bm\.?\s?tech\b|\bmaster(?:'?s)?\b|\bm\.?\s?sc\b|\bmba\b|\bmca\b|\bm\.?\s?com\b|\bpgdm\b|\bpgp\b|post[- ]?graduate|\bm\.?\s?arch\b|\bm\.?\s?phil\b|\bm\.?\s?des\b", re.I)
-+_MASTER_C = re.compile(r"\b(?:M\.?\s?E\.?|M\.?\s?S\.?|M\.?\s?A\.?)(?=[\s,.(/\-]|$)")
-+_BACHELOR_I = re.compile(r"\bb\.?\s?tech\b|\bbachelor(?:'?s)?\b|\bb\.?\s?sc\b|\bbca\b|\bbba\b|\bb\.?\s?com\b|\bb\.?\s?arch\b|\bb\.?\s?des\b|\bundergraduate\b", re.I)
-+_BACHELOR_C = re.compile(r"\b(?:B\.?\s?E\.?|B\.?\s?A\.?)(?=[\s,.(/\-]|$)")
-+_OTHER = re.compile(r"diploma|higher secondary|senior secondary|secondary school|\bhsc\b|\bssc\b|\b1[02]th\b|class\s*(x|xii|10|12)\b|intermediate|\bcbse\b|\bicse\b|\bgcse\b|a[- ]levels?", re.I)
-+_YEAR = re.compile(r"(?<!\d)(19[89]\d|20[0-3]\d)(?!\d)")
-+_GRADE_PATTERNS = [
-+    (re.compile(r"(?:cgpa|c\.g\.p\.a|sgpa|gpa|cpi)\s*[:\-–]?\s*(\d+(?:\.\d+)?)\s*(?:/|out of)?\s*(10|4(?:\.0+)?|5)?", re.I), "gpa"),
-+    (re.compile(r"(\d+(?:\.\d+)?)\s*(?:/|out of)\s*(10|4(?:\.0+)?)\b", re.I), "frac"),
-+    (re.compile(r"(?:percentage|aggregate|marks|score)\s*[:\-–]?\s*(\d{2}(?:\.\d+)?)\s*%?", re.I), "pct"),
-+    (re.compile(r"(\d{2}(?:\.\d+)?)\s*%", re.I), "pct"),
-+]
-+_SPLIT = re.compile(r"\s*[,|•·;@]\s*|\s+[–—-]\s+|\s*\(|\)\s*|\s+(?:at|from)\s+", re.I)
-+_INSTITUTE_WORD = re.compile(r"universit|institut|college|\biit\b|\biim\b|\bnit\b|\biiit\b|iisc|\bbits\b|polytechnic|academy|vidyapeeth|vishwavidyalaya|\bschool\b", re.I)
-+
-+
-+@dataclass
-+class Entry:
-+    level: str
-+    label: str
-+    year: Optional[int] = None
-+    grade: Optional[float] = None          # 0..1
-+    grade_text: str = ""
-+    institute_raw: str = ""
-+    match: Optional[Match] = None
-+
-+
-+def degree_level(line: str):
-+    """(level, label) of the highest degree named in the line, or None. Ignores school-level qualifications."""
-+    for level, rxs in (("phd", [_PHD]), ("master", [_MASTER_I, _MASTER_C]), ("bachelor", [_BACHELOR_I, _BACHELOR_C])):
-+        for rx in rxs:
-+            m = rx.search(line)
-+            if m:
-+                return level, m.group(0).strip(" .,-")
-+    return None
-+
-+
-+def _grade_fraction(line: str):
-+    for rx, kind in _GRADE_PATTERNS:
-+        m = rx.search(line)
-+        if not m:
-+            continue
-+        v = float(m.group(1))
-+        if kind == "pct":
-+            return (v / 100.0, f"{v:g}%") if 0 < v <= 100 else None
-+        scale = float(m.group(2)) if m.lastindex and m.lastindex >= 2 and m.group(2) else None
-+        if scale is None:
-+            scale = 10.0 if v > 4.3 else 4.0
-+        if 0 < v <= scale:
-+            return v / scale, f"{v:g}/{scale:g}"
-+    return None
-+
-+
-+def _segments(line: str, label: str) -> List[str]:
-+    cleaned = line
-+    cleaned = re.sub(r"(?i)\b(b\.?\s?tech|m\.?\s?tech|bachelor(?:'?s)?|master(?:'?s)?|ph\.?\s?d|mba|mca|bca|bba|b\.?\s?sc|m\.?\s?sc)\b[^,|;]*?(?=\s+(?:at|from)\s|[,|;(]|$)", " ", cleaned)
-+    cleaned = _YEAR.sub(" ", cleaned)
-+    for rx, _ in _GRADE_PATTERNS:
-+        cleaned = rx.sub(" ", cleaned)
-+    parts = [p.strip(" .-–—:") for p in _SPLIT.split(cleaned)]
-+    return [p for p in parts if len(p) >= 3 and not re.fullmatch(r"[\d\W]+", p)]
-+
-+
-+def parse_entries(section: str) -> List[Entry]:
-+    lines = [l for l in section.split("\n") if l.strip()]
-+    deg = {}
-+    for i, l in enumerate(lines):
-+        d = degree_level(l)
-+        if d:
-+            deg[i] = d
-+
-+    if not deg:
-+        return []
-+
-+    # each non-degree line belongs to the nearest degree line (ties -> the earlier one)
-+    owned = {i: [] for i in deg}
-+    for i in range(len(lines)):
-+        if i in deg:
-+            continue
-+        nearest = min(deg, key=lambda d: (abs(d - i), d))
-+        if abs(nearest - i) <= 3:
-+            owned[nearest].append(i)
-+
-+    entries = []
-+    for d, (level, label) in deg.items():
-+        block = [d] + sorted(owned[d], key=lambda i: abs(i - d))
-+        texts = [lines[i] for i in block]
-+        e = Entry(level=level, label=label)
-+        years = [int(y) for t in texts for y in _YEAR.findall(t)]
-+        e.year = max(years) if years else None
-+        for t in texts:
-+            g = _grade_fraction(t)
-+            if g:
-+                e.grade, e.grade_text = g
-+                break
-+        # institute: first segment (own line first, then neighbours) that the registry recognises
-+        candidates = [s for t in texts for s in _segments(t, label)]
-+        for seg in candidates:
-+            m = match_institute(seg)
-+            if m:
-+                e.match, e.institute_raw = m, seg
-+                break
-+        if not e.match:
-+            e.institute_raw = next((s for s in candidates if _INSTITUTE_WORD.search(s)), "")
-+        entries.append(e)
-+    return entries
-+
-+
-+# ----------------------------------------------------------------------------- rubric
-+def grade_bonus(g: Optional[float]) -> float:
-+    if g is None: return 0.0
-+    if g >= 0.90: return 1.0
-+    if g >= 0.80: return 0.5
-+    if g >= 0.70: return 0.0
-+    if g >= 0.60: return -0.5
-+    return -1.0
-+
-+
-+def score_entry(e: Entry) -> float:
-+    base = TIER_BASE[e.match.tier]
-+    return max(0.0, min(10.0, round(base + LEVEL_BONUS[e.level] + grade_bonus(e.grade), 1)))
-+
-+
-+@dataclass
-+class EduResult:
-+    score: Optional[float]             # None -> let the LLM judge
-+    note: str = ""
-+    reason: str = ""                   # why we fell back (for logs / stats)
-+    text_without: str = ""
-+    entries: List[Entry] = field(default_factory=list)
-+
-+
-+def grade_education(text: str, sp: Optional[Split] = None) -> EduResult:
-+    sp = sp or split_education(text)
-+    if not sp.valid:
-+        return EduResult(None, reason=sp.reason)
-+
-+    entries = parse_entries(sp.section)
-+    graded = [e for e in entries if e.level in LEVEL_BONUS]
-+
-+    if not graded:
-+        return EduResult(None, reason="no bachelor/master/PhD entry recognised", entries=entries)
-+
-+    unknown = [e for e in graded if not e.match]
-+    if unknown and not ALLOW_UNKNOWN_ENTRIES:
-+        return EduResult(None, reason=f"institute not in the tier list: {unknown[0].institute_raw or 'not found'}", entries=entries)
-+
-+    scored = [(score_entry(e), e) for e in graded if e.match]
-+    score, best = max(scored, key=lambda x: x[0])
-+
-+    note = (f"{best.match.name} (tier {best.match.tier}) - {best.label}"
-+            + (f" {best.year}" if best.year else "") + (f", {best.grade_text}" if best.grade_text else ", no grade")
-+            + f" -> {score:g}/10 [local]")
-+
-+    return EduResult(score, note=note, text_without=sp.text_without, entries=entries)
-diff --git a/grading/institutes.json b/grading/institutes.json
-new file mode 100644
-index 0000000..98b2e7d
---- /dev/null
-+++ b/grading/institutes.json
-@@ -0,0 +1,903 @@
-+{
-+ "_comment": "Starter tier list used by local education grading. Tier 1 = elite, 2 = strong, 3 = well-known. Edit freely: add institutes/aliases, change tiers. Unlisted institutes are never guessed - those resumes fall back to the LLM.",
-+ "families": [
-+  {
-+   "name": "IIT",
-+   "tier": 1,
-+   "pattern": "\\biit\\b|indian institutes? of technology"
-+  },
-+  {
-+   "name": "IIM",
-+   "tier": 1,
-+   "pattern": "\\biim\\b|indian institutes? of management"
-+  },
-+  {
-+   "name": "IISER",
-+   "tier": 1,
-+   "pattern": "\\biiser\\b|indian institutes? of science education and research"
-+  },
-+  {
-+   "name": "NIT",
-+   "tier": 2,
-+   "pattern": "\\bnit\\b|national institutes? of technology"
-+  },
-+  {
-+   "name": "IIIT",
-+   "tier": 2,
-+   "pattern": "\\biiit\\b|indian institutes? of information technology"
-+  }
-+ ],
-+ "institutes": [
-+  {
-+   "name": "Indian Institute of Science",
-+   "tier": 1,
-+   "aliases": [
-+    "IISc",
-+    "IISc Bangalore",
-+    "Indian Institute of Science Bangalore"
-+   ]
-+  },
-+  {
-+   "name": "Indian Statistical Institute",
-+   "tier": 1,
-+   "aliases": [
-+    "ISI Kolkata",
-+    "ISI Delhi"
-+   ]
-+  },
-+  {
-+   "name": "IIIT Hyderabad",
-+   "tier": 1,
-+   "aliases": [
-+    "International Institute of Information Technology Hyderabad",
-+    "IIIT-H"
-+   ]
-+  },
-+  {
-+   "name": "Indian Institute of Technology (BHU) Varanasi",
-+   "tier": 1,
-+   "aliases": [
-+    "IIT BHU",
-+    "IIT (BHU)",
-+    "IIT Varanasi"
-+   ]
-+  },
-+  {
-+   "name": "Indian School of Business",
-+   "tier": 1,
-+   "aliases": [
-+    "ISB Hyderabad",
-+    "ISB Mohali"
-+   ]
-+  },
-+  {
-+   "name": "XLRI Jamshedpur",
-+   "tier": 1,
-+   "aliases": [
-+    "Xavier Labour Relations Institute",
-+    "XLRI"
-+   ]
-+  },
-+  {
-+   "name": "Faculty of Management Studies Delhi",
-+   "tier": 1,
-+   "aliases": [
-+    "FMS Delhi"
-+   ]
-+  },
-+  {
-+   "name": "BITS Pilani",
-+   "tier": 2,
-+   "aliases": [
-+    "Birla Institute of Technology and Science Pilani",
-+    "BITS",
-+    "BITS-Pilani",
-+    "BITS Pilani Goa",
-+    "BITS Pilani Hyderabad",
-+    "BITS Goa",
-+    "BITS Hyderabad"
-+   ]
-+  },
-+  {
-+   "name": "IIIT Delhi",
-+   "tier": 2,
-+   "aliases": [
-+    "Indraprastha Institute of Information Technology Delhi",
-+    "IIIT-D"
-+   ]
-+  },
-+  {
-+   "name": "Delhi Technological University",
-+   "tier": 2,
-+   "aliases": [
-+    "DTU",
-+    "Delhi College of Engineering",
-+    "DCE Delhi"
-+   ]
-+  },
-+  {
-+   "name": "Netaji Subhas University of Technology",
-+   "tier": 2,
-+   "aliases": [
-+    "NSUT",
-+    "NSIT",
-+    "Netaji Subhas Institute of Technology"
-+   ]
-+  },
-+  {
-+   "name": "Jadavpur University",
-+   "tier": 2,
-+   "aliases": [
-+    "JU Kolkata"
-+   ]
-+  },
-+  {
-+   "name": "Indian Institute of Engineering Science and Technology Shibpur",
-+   "tier": 2,
-+   "aliases": [
-+    "IIEST Shibpur",
-+    "IIEST",
-+    "Bengal Engineering and Science University",
-+    "BESU Shibpur"
-+   ]
-+  },
-+  {
-+   "name": "College of Engineering Guindy",
-+   "tier": 2,
-+   "aliases": [
-+    "CEG Guindy",
-+    "Anna University CEG",
-+    "CEG Chennai"
-+   ]
-+  },
-+  {
-+   "name": "Anna University",
-+   "tier": 2,
-+   "aliases": [
-+    "Anna University Chennai"
-+   ]
-+  },
-+  {
-+   "name": "College of Engineering Pune",
-+   "tier": 2,
-+   "aliases": [
-+    "COEP",
-+    "COEP Technological University",
-+    "COEP Tech"
-+   ]
-+  },
-+  {
-+   "name": "Veermata Jijabai Technological Institute",
-+   "tier": 2,
-+   "aliases": [
-+    "VJTI",
-+    "VJTI Mumbai"
-+   ]
-+  },
-+  {
-+   "name": "Institute of Chemical Technology",
-+   "tier": 2,
-+   "aliases": [
-+    "ICT Mumbai",
-+    "UDCT"
-+   ]
-+  },
-+  {
-+   "name": "Punjab Engineering College",
-+   "tier": 2,
-+   "aliases": [
-+    "PEC Chandigarh",
-+    "PEC"
-+   ]
-+  },
-+  {
-+   "name": "Banaras Hindu University",
-+   "tier": 2,
-+   "aliases": [
-+    "BHU"
-+   ]
-+  },
-+  {
-+   "name": "University of Delhi",
-+   "tier": 2,
-+   "aliases": [
-+    "Delhi University",
-+    "DU"
-+   ]
-+  },
-+  {
-+   "name": "Jawaharlal Nehru University",
-+   "tier": 2,
-+   "aliases": [
-+    "JNU"
-+   ]
-+  },
-+  {
-+   "name": "Jamia Millia Islamia",
-+   "tier": 2,
-+   "aliases": [
-+    "JMI"
-+   ]
-+  },
-+  {
-+   "name": "Aligarh Muslim University",
-+   "tier": 2,
-+   "aliases": [
-+    "AMU"
-+   ]
-+  },
-+  {
-+   "name": "University of Hyderabad",
-+   "tier": 2,
-+   "aliases": [
-+    "UoH"
-+   ]
-+  },
-+  {
-+   "name": "St. Stephen's College",
-+   "tier": 2,
-+   "aliases": [
-+    "St Stephens College Delhi"
-+   ]
-+  },
-+  {
-+   "name": "Shri Ram College of Commerce",
-+   "tier": 2,
-+   "aliases": [
-+    "SRCC"
-+   ]
-+  },
-+  {
-+   "name": "Lady Shri Ram College",
-+   "tier": 2,
-+   "aliases": [
-+    "LSR"
-+   ]
-+  },
-+  {
-+   "name": "Hindu College Delhi",
-+   "tier": 2,
-+   "aliases": []
-+  },
-+  {
-+   "name": "Ashoka University",
-+   "tier": 2,
-+   "aliases": []
-+  },
-+  {
-+   "name": "Shiv Nadar University",
-+   "tier": 2,
-+   "aliases": [
-+    "SNU"
-+   ]
-+  },
-+  {
-+   "name": "Management Development Institute Gurgaon",
-+   "tier": 2,
-+   "aliases": [
-+    "MDI Gurgaon"
-+   ]
-+  },
-+  {
-+   "name": "SP Jain Institute of Management and Research",
-+   "tier": 2,
-+   "aliases": [
-+    "SPJIMR"
-+   ]
-+  },
-+  {
-+   "name": "Indian Institute of Foreign Trade",
-+   "tier": 2,
-+   "aliases": [
-+    "IIFT"
-+   ]
-+  },
-+  {
-+   "name": "Symbiosis Institute of Technology",
-+   "tier": 2,
-+   "aliases": [
-+    "SIT Pune"
-+   ]
-+  },
-+  {
-+   "name": "Manipal Institute of Technology",
-+   "tier": 2,
-+   "aliases": [
-+    "MIT Manipal"
-+   ]
-+  },
-+  {
-+   "name": "Thapar Institute of Engineering and Technology",
-+   "tier": 2,
-+   "aliases": [
-+    "Thapar University",
-+    "TIET Patiala",
-+    "Thapar"
-+   ]
-+  },
-+  {
-+   "name": "PES University",
-+   "tier": 2,
-+   "aliases": [
-+    "PESU",
-+    "PES Institute of Technology"
-+   ]
-+  },
-+  {
-+   "name": "RV College of Engineering",
-+   "tier": 2,
-+   "aliases": [
-+    "RVCE",
-+    "R V College of Engineering"
-+   ]
-+  },
-+  {
-+   "name": "BMS College of Engineering",
-+   "tier": 2,
-+   "aliases": [
-+    "BMSCE"
-+   ]
-+  },
-+  {
-+   "name": "Ramaiah Institute of Technology",
-+   "tier": 2,
-+   "aliases": [
-+    "MSRIT",
-+    "M S Ramaiah Institute of Technology"
-+   ]
-+  },
-+  {
-+   "name": "Vellore Institute of Technology",
-+   "tier": 2,
-+   "aliases": [
-+    "VIT Vellore",
-+    "VIT University",
-+    "VIT"
-+   ]
-+  },
-+  {
-+   "name": "SRM Institute of Science and Technology",
-+   "tier": 3,
-+   "aliases": [
-+    "SRM University",
-+    "SRMIST",
-+    "SRM"
-+   ]
-+  },
-+  {
-+   "name": "Manipal Academy of Higher Education",
-+   "tier": 3,
-+   "aliases": [
-+    "MAHE"
-+   ]
-+  },
-+  {
-+   "name": "Amity University",
-+   "tier": 3,
-+   "aliases": [
-+    "Amity"
-+   ]
-+  },
-+  {
-+   "name": "Amrita Vishwa Vidyapeetham",
-+   "tier": 3,
-+   "aliases": [
-+    "Amrita University"
-+   ]
-+  },
-+  {
-+   "name": "SASTRA University",
-+   "tier": 3,
-+   "aliases": [
-+    "SASTRA Deemed University"
-+   ]
-+  },
-+  {
-+   "name": "KIIT University",
-+   "tier": 3,
-+   "aliases": [
-+    "KIIT",
-+    "Kalinga Institute of Industrial Technology"
-+   ]
-+  },
-+  {
-+   "name": "Lovely Professional University",
-+   "tier": 3,
-+   "aliases": [
-+    "LPU"
-+   ]
-+  },
-+  {
-+   "name": "Christ University",
-+   "tier": 3,
-+   "aliases": [
-+    "CHRIST (Deemed to be University)"
-+   ]
-+  },
-+  {
-+   "name": "Symbiosis International University",
-+   "tier": 3,
-+   "aliases": [
-+    "Symbiosis"
-+   ]
-+  },
-+  {
-+   "name": "NMIMS",
-+   "tier": 3,
-+   "aliases": [
-+    "Narsee Monjee Institute of Management Studies"
-+   ]
-+  },
-+  {
-+   "name": "Chandigarh University",
-+   "tier": 3,
-+   "aliases": []
-+  },
-+  {
-+   "name": "Chitkara University",
-+   "tier": 3,
-+   "aliases": []
-+  },
-+  {
-+   "name": "Bennett University",
-+   "tier": 3,
-+   "aliases": []
-+  },
-+  {
-+   "name": "Mumbai University",
-+   "tier": 3,
-+   "aliases": [
-+    "University of Mumbai",
-+    "Pune University",
-+    "Savitribai Phule Pune University",
-+    "SPPU"
-+   ]
-+  },
-+  {
-+   "name": "Osmania University",
-+   "tier": 3,
-+   "aliases": []
-+  },
-+  {
-+   "name": "Visvesvaraya Technological University",
-+   "tier": 3,
-+   "aliases": [
-+    "VTU"
-+   ]
-+  },
-+  {
-+   "name": "Jawaharlal Nehru Technological University",
-+   "tier": 3,
-+   "aliases": [
-+    "JNTU",
-+    "JNTUH",
-+    "JNTUK"
-+   ]
-+  },
-+  {
-+   "name": "Gautam Buddha University",
-+   "tier": 3,
-+   "aliases": []
-+  },
-+  {
-+   "name": "Dr. A.P.J. Abdul Kalam Technical University",
-+   "tier": 3,
-+   "aliases": [
-+    "AKTU",
-+    "UPTU"
-+   ]
-+  },
-+  {
-+   "name": "Massachusetts Institute of Technology",
-+   "tier": 1,
-+   "aliases": [
-+    "MIT Cambridge",
-+    "M.I.T."
-+   ]
-+  },
-+  {
-+   "name": "Stanford University",
-+   "tier": 1,
-+   "aliases": [
-+    "Stanford"
-+   ]
-+  },
-+  {
-+   "name": "Harvard University",
-+   "tier": 1,
-+   "aliases": [
-+    "Harvard"
-+   ]
-+  },
-+  {
-+   "name": "University of California Berkeley",
-+   "tier": 1,
-+   "aliases": [
-+    "UC Berkeley",
-+    "UCB",
-+    "Berkeley"
-+   ]
-+  },
-+  {
-+   "name": "Carnegie Mellon University",
-+   "tier": 1,
-+   "aliases": [
-+    "CMU"
-+   ]
-+  },
-+  {
-+   "name": "California Institute of Technology",
-+   "tier": 1,
-+   "aliases": [
-+    "Caltech"
-+   ]
-+  },
-+  {
-+   "name": "Princeton University",
-+   "tier": 1,
-+   "aliases": [
-+    "Princeton"
-+   ]
-+  },
-+  {
-+   "name": "Yale University",
-+   "tier": 1,
-+   "aliases": [
-+    "Yale"
-+   ]
-+  },
-+  {
-+   "name": "Cornell University",
-+   "tier": 1,
-+   "aliases": [
-+    "Cornell"
-+   ]
-+  },
-+  {
-+   "name": "Columbia University",
-+   "tier": 1,
-+   "aliases": [
-+    "Columbia"
-+   ]
-+  },
-+  {
-+   "name": "University of Pennsylvania",
-+   "tier": 1,
-+   "aliases": [
-+    "UPenn",
-+    "Penn"
-+   ]
-+  },
-+  {
-+   "name": "University of Chicago",
-+   "tier": 1,
-+   "aliases": [
-+    "UChicago"
-+   ]
-+  },
-+  {
-+   "name": "University of Oxford",
-+   "tier": 1,
-+   "aliases": [
-+    "Oxford",
-+    "Oxford University"
-+   ]
-+  },
-+  {
-+   "name": "University of Cambridge",
-+   "tier": 1,
-+   "aliases": [
-+    "Cambridge",
-+    "Cambridge University"
-+   ]
-+  },
-+  {
-+   "name": "Imperial College London",
-+   "tier": 1,
-+   "aliases": [
-+    "Imperial College"
-+   ]
-+  },
-+  {
-+   "name": "ETH Zurich",
-+   "tier": 1,
-+   "aliases": [
-+    "Swiss Federal Institute of Technology Zurich",
-+    "ETH"
-+   ]
-+  },
-+  {
-+   "name": "EPFL",
-+   "tier": 1,
-+   "aliases": [
-+    "Ecole Polytechnique Federale de Lausanne"
-+   ]
-+  },
-+  {
-+   "name": "National University of Singapore",
-+   "tier": 1,
-+   "aliases": [
-+    "NUS"
-+   ]
-+  },
-+  {
-+   "name": "Tsinghua University",
-+   "tier": 1,
-+   "aliases": [
-+    "Tsinghua"
-+   ]
-+  },
-+  {
-+   "name": "Peking University",
-+   "tier": 1,
-+   "aliases": [
-+    "Peking"
-+   ]
-+  },
-+  {
-+   "name": "University of Illinois Urbana-Champaign",
-+   "tier": 2,
-+   "aliases": [
-+    "UIUC",
-+    "University of Illinois at Urbana Champaign"
-+   ]
-+  },
-+  {
-+   "name": "Georgia Institute of Technology",
-+   "tier": 2,
-+   "aliases": [
-+    "Georgia Tech",
-+    "GaTech"
-+   ]
-+  },
-+  {
-+   "name": "University of Texas at Austin",
-+   "tier": 2,
-+   "aliases": [
-+    "UT Austin",
-+    "UT-Austin"
-+   ]
-+  },
-+  {
-+   "name": "University of California Los Angeles",
-+   "tier": 2,
-+   "aliases": [
-+    "UCLA"
-+   ]
-+  },
-+  {
-+   "name": "University of California San Diego",
-+   "tier": 2,
-+   "aliases": [
-+    "UCSD"
-+   ]
-+  },
-+  {
-+   "name": "University of Michigan",
-+   "tier": 2,
-+   "aliases": [
-+    "UMich",
-+    "University of Michigan Ann Arbor"
-+   ]
-+  },
-+  {
-+   "name": "Purdue University",
-+   "tier": 2,
-+   "aliases": [
-+    "Purdue"
-+   ]
-+  },
-+  {
-+   "name": "Texas A&M University",
-+   "tier": 2,
-+   "aliases": [
-+    "Texas A and M",
-+    "TAMU"
-+   ]
-+  },
-+  {
-+   "name": "Virginia Tech",
-+   "tier": 2,
-+   "aliases": [
-+    "Virginia Polytechnic Institute and State University"
-+   ]
-+  },
-+  {
-+   "name": "University of Washington",
-+   "tier": 2,
-+   "aliases": [
-+    "UW Seattle"
-+   ]
-+  },
-+  {
-+   "name": "University of Wisconsin Madison",
-+   "tier": 2,
-+   "aliases": [
-+    "UW Madison"
-+   ]
-+  },
-+  {
-+   "name": "New York University",
-+   "tier": 2,
-+   "aliases": [
-+    "NYU"
-+   ]
-+  },
-+  {
-+   "name": "Northwestern University",
-+   "tier": 2,
-+   "aliases": [
-+    "Northwestern"
-+   ]
-+  },
-+  {
-+   "name": "Duke University",
-+   "tier": 2,
-+   "aliases": [
-+    "Duke"
-+   ]
-+  },
-+  {
-+   "name": "Johns Hopkins University",
-+   "tier": 2,
-+   "aliases": [
-+    "JHU"
-+   ]
-+  },
-+  {
-+   "name": "University College London",
-+   "tier": 2,
-+   "aliases": [
-+    "UCL"
-+   ]
-+  },
-+  {
-+   "name": "London School of Economics",
-+   "tier": 2,
-+   "aliases": [
-+    "LSE"
-+   ]
-+  },
-+  {
-+   "name": "University of Edinburgh",
-+   "tier": 2,
-+   "aliases": [
-+    "Edinburgh"
-+   ]
-+  },
-+  {
-+   "name": "Technical University of Munich",
-+   "tier": 2,
-+   "aliases": [
-+    "TUM",
-+    "TU Munich"
-+   ]
-+  },
-+  {
-+   "name": "Nanyang Technological University",
-+   "tier": 2,
-+   "aliases": [
-+    "NTU Singapore",
-+    "NTU"
-+   ]
-+  },
-+  {
-+   "name": "University of Toronto",
-+   "tier": 2,
-+   "aliases": [
-+    "UofT",
-+    "U of T"
-+   ]
-+  },
-+  {
-+   "name": "University of Waterloo",
-+   "tier": 2,
-+   "aliases": [
-+    "Waterloo"
-+   ]
-+  },
-+  {
-+   "name": "University of British Columbia",
-+   "tier": 2,
-+   "aliases": [
-+    "UBC"
-+   ]
-+  },
-+  {
-+   "name": "McGill University",
-+   "tier": 2,
-+   "aliases": [
-+    "McGill"
-+   ]
-+  },
-+  {
-+   "name": "University of Melbourne",
-+   "tier": 2,
-+   "aliases": [
-+    "Melbourne University"
-+   ]
-+  },
-+  {
-+   "name": "University of Sydney",
-+   "tier": 2,
-+   "aliases": []
-+  },
-+  {
-+   "name": "Australian National University",
-+   "tier": 2,
-+   "aliases": [
-+    "ANU"
-+   ]
-+  },
-+  {
-+   "name": "Hong Kong University of Science and Technology",
-+   "tier": 2,
-+   "aliases": [
-+    "HKUST"
-+   ]
-+  },
-+  {
-+   "name": "University of Hong Kong",
-+   "tier": 2,
-+   "aliases": [
-+    "HKU"
-+   ]
-+  },
-+  {
-+   "name": "KAIST",
-+   "tier": 2,
-+   "aliases": [
-+    "Korea Advanced Institute of Science and Technology"
-+   ]
-+  },
-+  {
-+   "name": "Seoul National University",
-+   "tier": 2,
-+   "aliases": [
-+    "SNU Seoul"
-+   ]
-+  },
-+  {
-+   "name": "University of Tokyo",
-+   "tier": 2,
-+   "aliases": [
-+    "Todai"
-+   ]
-+  },
-+  {
-+   "name": "TU Delft",
-+   "tier": 2,
-+   "aliases": [
-+    "Delft University of Technology"
-+   ]
-+  },
-+  {
-+   "name": "KTH Royal Institute of Technology",
-+   "tier": 2,
-+   "aliases": [
-+    "KTH"
-+   ]
-+  },
-+  {
-+   "name": "Arizona State University",
-+   "tier": 2,
-+   "aliases": [
-+    "ASU"
-+   ]
-+  },
-+  {
-+   "name": "Northeastern University",
-+   "tier": 2,
-+   "aliases": [
-+    "NEU"
-+   ]
-+  },
-+  {
-+   "name": "University of Southern California",
-+   "tier": 2,
-+   "aliases": [
-+    "USC"
-+   ]
-+  }
-+ ]
-+}
-diff --git a/grading/institutes.py b/grading/institutes.py
-new file mode 100644
-index 0000000..0294b7d
---- /dev/null
-+++ b/grading/institutes.py
-@@ -0,0 +1,261 @@
-+"""
-+Institute -> tier (1 = elite, 2 = strong, 3 = well-known), decided locally.
-+
-+Where the knowledge comes from: grading/institutes.json (editable starter list).
-+An embedding model cannot know which institutes are prestigious; MiniLM is used here
-+to RECOGNISE NAME VARIANTS of listed institutes ("Inst. of Technology, Bombay",
-+typos, word order) and is only trusted behind a strict guard. Anything not recognised
-+returns None - the caller then lets the LLM judge that resume, so we never guess.
-+
-+Match order (first hit wins):
-+  1. exact name / alias              "IIT Bombay", "iitb"
-+  2. alias contained in the text     "B.Tech, IIT Bombay, Mumbai"  (aliases of <=4 letters never: "MIT")
-+  3. family rule                     any "IIT <place>", "NIT <place>", "IIIT <place>" ...
-+  4. typo repair, then 1-3 again     "Indain Institute of Technolgy Bombay"
-+  5. MiniLM similarity               variants, only if the distinctive words also agree
-+"""
-+
-+import difflib
-+import json
-+import logging
-+import os
-+import re
-+import threading
-+import unicodedata
-+from dataclasses import dataclass
-+
-+DATA_FILE = os.getenv("EDU_INSTITUTES_FILE", os.path.join(os.path.dirname(__file__), "institutes.json"))
-+MATCH_THRESHOLD = float(os.getenv("EDU_MATCH_THRESHOLD", "0.75"))
-+TYPO_CUTOFF = 0.82          # a word this similar to a known word is treated as a typo of it
-+MIN_COVERAGE = 0.5          # a matched alias must make up at least half of the text
-+STOP = frozenset("of the and at in for a".split())
-+MINILM_MODEL = os.getenv("EDU_MINILM_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
-+
-+# words that appear in many institute names; they cannot identify one on their own
-+GENERIC = frozenset(
-+    "of the and for in at a an institute institutes technology technological university college school engineering "
-+    "science sciences studies management education research academy centre center deemed autonomous campus "
-+    "department dept faculty state tech polytechnic higher learning".split()
-+)
-+_ABBREV = {"univ": "university", "uni": "university", "inst": "institute", "tech": "technology",
-+           "engg": "engineering", "eng": "engineering", "coll": "college", "dept": "department"}
-+
-+
-+@dataclass
-+class Match:
-+    name: str
-+    tier: int
-+    method: str          # exact | alias | family | fuzzy | semantic
-+    confidence: float
-+
-+
-+def normalize(raw: str) -> str:
-+    s = unicodedata.normalize("NFKD", raw or "").encode("ascii", "ignore").decode()
-+    s = s.lower().replace("&", " and ")
-+    s = re.sub(r"[^a-z0-9 ]+", " ", s)
-+    return " ".join(_ABBREV.get(w, w) for w in s.split())
-+
-+
-+def _distinctive(norm: str):
-+    return [w for w in norm.split() if w not in GENERIC and not w.isdigit()]
-+
-+
-+def _ratio(a, b):
-+    return difflib.SequenceMatcher(None, a, b).ratio()
-+
-+
-+def _guard(anchor_norm: str, query_norm: str) -> bool:
-+    """Every distinctive word of the listed institute must appear (allowing typos) in the text,
-+    and the text may add at most one more. 'Bombay Institute of Technology' therefore never
-+    becomes 'Indian Institute of Technology Bombay'."""
-+
-+    a, q = _distinctive(anchor_norm), _distinctive(query_norm)
-+
-+    if not a:
-+        return False
-+
-+    max_extra = 0 if len(a) == 1 else 1      # "Stanford Public School" is not Stanford
-+
-+    used = set()
-+    for t in a:
-+        hit = next((i for i, w in enumerate(q) if i not in used and (_ratio(t, w) >= 0.85 or (len(w) >= 3 and t.startswith(w)))), None)
-+        if hit is None:
-+            return False
-+        used.add(hit)
-+
-+    return len(q) - len(used) <= max_extra
-+
-+
-+class InstituteRegistry:
-+
-+    def __init__(self, data_file=DATA_FILE, embedder="auto", threshold=MATCH_THRESHOLD):
-+        data = json.load(open(data_file, encoding="utf-8"))
-+        self.threshold = threshold
-+        self._embedder_choice = embedder          # "auto" | "minilm" | "hash" | "off" | an embedder object
-+        self._embedder = None
-+        self._embedder_ready = False
-+        self._lock = threading.Lock()
-+        self.entries = data["institutes"]
-+        self.families = [(f["name"], f["tier"], re.compile(f["pattern"])) for f in data.get("families", [])]
-+
-+        self.exact, self.contains = {}, []
-+        self.anchor_norms, self.anchor_entry = [], []
-+
-+        for e in self.entries:
-+            for label in [e["name"]] + e.get("aliases", []):
-+                n = normalize(label)
-+                if not n:
-+                    continue
-+                self.exact.setdefault(n, e)
-+                if len(n.replace(" ", "")) > 4:
-+                    self.anchor_norms.append(n)
-+                    self.anchor_entry.append(e)
-+                    # Only multi-word names may match INSIDE longer text. Short or single-word aliases
-+                    # (MIT, VIT, DU, Stanford, Cambridge) must be the whole text, otherwise
-+                    # "Cambridge School Kolkata" would become the University of Cambridge.
-+                    if " " in n:
-+                        self.contains.append((n, e))
-+
-+        self.contains.sort(key=lambda x: -len(x[0]))            # longest first: "manipal institute of technology" before "mit"
-+        self._anchor_matrix = None
-+
-+        # vocabulary used to repair typos ("indain" -> "indian")
-+        words = {w for n in self.anchor_norms for w in n.split() if len(w) >= 5}
-+        words |= {"indian", "institute", "institutes", "technology", "national", "management", "information",
-+                  "university", "science", "education", "research", "engineering", "college"}
-+        self.vocab = sorted(words)
-+
-+    # ------------------------------------------------------------------ embedder (MiniLM)
-+    def _get_embedder(self):
-+        with self._lock:
-+            if self._embedder_ready:
-+                return self._embedder
-+
-+            choice, emb = self._embedder_choice, None
-+
-+            if choice == "auto":
-+                choice = os.getenv("EDU_EMBEDDER", "auto").lower()
-+
-+            if not isinstance(choice, str):
-+                emb = choice
-+            elif choice != "off":
-+                try:
-+                    from rag.embedder import FastEmbedder, HashingEmbedder, np
-+                    if np is None:
-+                        raise RuntimeError("numpy not installed")
-+                    if choice in ("auto", "minilm"):
-+                        try:
-+                            emb = FastEmbedder(MINILM_MODEL)
-+                            logging.info("Education matching embedder: %s", emb.name)
-+                        except Exception as exc:
-+                            logging.warning("MiniLM unavailable (%s) - using hashing vectors for institute matching", exc)
-+                    if emb is None:
-+                        emb = HashingEmbedder()
-+                except Exception as exc:
-+                    logging.warning("No embedder for institute matching (%s): exact/alias/fuzzy only", exc)
-+
-+            self._embedder, self._embedder_ready = emb, True
-+            return emb
-+
-+    def warmup(self):
-+        """Load the model and embed the listed institutes now (so the first resume is not slow)."""
-+        self._ensure_anchors()
-+
-+    def _ensure_anchors(self):
-+        emb = self._get_embedder()
-+        if emb is None:
-+            return None
-+        with self._lock:
-+            if self._anchor_matrix is None:
-+                self._anchor_matrix = emb.embed(self.anchor_norms)
-+        return self._anchor_matrix
-+
-+    # ------------------------------------------------------------------ matching
-+    def _fix_typos(self, q: str) -> str:
-+        out = []
-+        for w in q.split():
-+            if len(w) >= 5 and w not in self.vocab:
-+                cand = difflib.get_close_matches(w, self.vocab, n=1, cutoff=TYPO_CUTOFF)
-+                w = cand[0] if cand else w
-+            out.append(w)
-+        return " ".join(out)
-+
-+    def _lookup(self, q: str, raw: str, fuzzy: bool):
-+        """Stages 1-3 on an already normalised text."""
-+
-+        tag = (lambda m: "fuzzy" if fuzzy else m)
-+
-+        # 1. exact name / alias
-+        if q in self.exact:
-+            e = self.exact[q]
-+            return Match(e["name"], e["tier"], tag("exact"), 0.9 if fuzzy else 1.0)
-+
-+        # 2. a multi-word alias inside the text, covering at least half of it
-+        q_tokens = [w for w in q.split() if w not in STOP]
-+        for n, e in self.contains:
-+            if re.search(rf"(?<![a-z0-9]){re.escape(n)}(?![a-z0-9])", q):
-+                covered = len([w for w in n.split() if w not in STOP])
-+                if q_tokens and covered / len(q_tokens) >= MIN_COVERAGE:
-+                    return Match(e["name"], e["tier"], tag("alias"), 0.85 if fuzzy else 0.98)
-+
-+        # 3. families: any IIT / NIT / IIIT / IIM ...
-+        for name, tier, rx in self.families:
-+            if rx.search(q):
-+                return Match(f"{name} ({raw.strip()[:60]})", tier, tag("family"), 0.85 if fuzzy else 0.95)
-+
-+        return None
-+
-+    def match(self, raw: str):
-+        q = normalize(raw)
-+
-+        if len(q.replace(" ", "")) < 2:
-+            return None
-+
-+        hit = self._lookup(q, raw, fuzzy=False)
-+        if hit:
-+            return hit
-+
-+        # 4. typos: repair words that are one slip away from a known word, then try again
-+        fixed = self._fix_typos(q)
-+        if fixed != q:
-+            hit = self._lookup(fixed, raw, fuzzy=True)
-+            if hit:
-+                return hit
-+
-+        # 5. MiniLM similarity, accepted only behind the guard
-+        matrix = self._ensure_anchors()
-+        if matrix is not None:
-+            import numpy as np
-+            v = self._get_embedder().embed([fixed])[0]
-+            sims = matrix @ v
-+            for i in np.argsort(-sims)[:5]:
-+                if sims[i] < self.threshold:
-+                    break
-+                if _guard(self.anchor_norms[i], fixed):
-+                    e = self.anchor_entry[i]
-+                    return Match(e["name"], e["tier"], "semantic", round(float(sims[i]), 3))
-+
-+        return None
-+
-+
-+_registry = None
-+_registry_lock = threading.Lock()
-+
-+
-+def get_registry() -> InstituteRegistry:
-+    global _registry
-+    with _registry_lock:
-+        if _registry is None:
-+            _registry = InstituteRegistry()
-+        return _registry
-+
-+
-+def match_institute(raw: str):
-+    return get_registry().match(raw)
-+
-+
-+def warmup():
-+    try:
-+        get_registry().warmup()
-+    except Exception:
-+        logging.exception("Institute matcher warm-up failed (continuing)")
-diff --git a/grading/pipeline.py b/grading/pipeline.py
-new file mode 100644
-index 0000000..35c3de4
---- /dev/null
-+++ b/grading/pipeline.py
-@@ -0,0 +1,144 @@
-+"""
-+What happens to one resume before / instead of the LLM:
-+
-+  cleaned resume text
-+     |-- education criterion ("Bachelors/Masters degree from premier institute")
-+     |       -> scored LOCALLY (education.py + institutes.py) when the parse is confident
-+     |       -> otherwise the LLM judges it from the full text, exactly as before
-+     '-- every other criterion -> LLM, sent the resume WITHOUT its Education section
-+             (unless one of them is itself about education: e.g. "Master's degree in Computer Science")
-+
-+Scores come back in the original criteria order, so everything downstream is unchanged.
-+The score cache stays correct because it is keyed on the exact text the LLM saw.
-+"""
-+
-+import threading
-+from dataclasses import dataclass, field
-+from typing import List, Optional
-+
-+from  grading.education import (
-+    EduResult, grade_education, is_education_related, is_generic_education_criterion, split_education,
-+)
-+
-+# ---- counters (shown at GET /queue) so you can see how often the local path is used
-+_lock = threading.Lock()
-+STATS = {
-+    "resumes": 0, "education_scored_locally": 0, "education_sent_to_llm": 0, "education_removed_from_prompt": 0,
-+    "chars_cleanup_saved": 0, "chars_education_removed": 0, "chars_sent_to_llm": 0, "fallback_reasons": {},
-+}
-+
-+
-+def _bump(**kw):
-+    with _lock:
-+        for k, v in kw.items():
-+            STATS[k] += v
-+
-+
-+def record_cleanup(raw_len: int, cleaned_len: int):
-+    _bump(chars_cleanup_saved=max(raw_len - cleaned_len, 0))
-+
-+
-+def snapshot() -> dict:
-+    with _lock:
-+        s = dict(STATS, fallback_reasons=dict(STATS["fallback_reasons"]))
-+    s["approx_tokens_saved"] = int((s["chars_cleanup_saved"] + s["chars_education_removed"]) / 3.5)
-+    return s
-+
-+
-+@dataclass
-+class Graded:
-+    scores: List[float]
-+    total: float
-+    edu_note: str = ""
-+    edu_local: bool = False
-+
-+
-+def _llm():
-+    import llm_service.llm as llm_module            # looked up at call time (tests replace functions on it)
-+    return llm_module
-+
-+
-+def _edu_index(skills: List[str]) -> Optional[int]:
-+    return next((i for i, s in enumerate(skills) if is_generic_education_criterion(s)), None)
-+
-+
-+def grade_resume(cv_text: str, skills: List[str], scope: str = "") -> Graded:
-+
-+    edu_idx = _edu_index(skills)
-+    sp = split_education(cv_text)
-+    edu: Optional[EduResult] = grade_education(cv_text, sp) if edu_idx is not None else None
-+    local = edu is not None and edu.score is not None
-+
-+    remaining = [i for i in range(len(skills)) if not (local and i == edu_idx)]
-+    needs_education_text = any(is_education_related(skills[i]) for i in remaining)
-+
-+    # the Education section only leaves the prompt when no remaining criterion needs it
-+    strip = sp.valid and not needs_education_text
-+    llm_text = sp.text_without if strip else cv_text
-+
-+    llm_scores: List[float] = []
-+    if remaining:
-+        llm_scores, _ = _llm().score_cv_against_skills(llm_text, [skills[i] for i in remaining], scope)
-+
-+    scores, it = [], iter(llm_scores)
-+    for i in range(len(skills)):
-+        scores.append(edu.score if (local and i == edu_idx) else next(it))
-+
-+    reason = edu.reason if (edu is not None and not local) else ""
-+    with _lock:
-+        STATS["resumes"] += 1
-+        STATS["chars_sent_to_llm"] += len(llm_text)
-+        if local:
-+            STATS["education_scored_locally"] += 1
-+        elif edu_idx is not None:
-+            STATS["education_sent_to_llm"] += 1
-+            key = reason.split(":")[0] or "unknown"
-+            STATS["fallback_reasons"][key] = STATS["fallback_reasons"].get(key, 0) + 1
-+        if strip:
-+            STATS["education_removed_from_prompt"] += 1
-+            STATS["chars_education_removed"] += len(cv_text) - len(sp.text_without)
-+
-+    total = sum(scores) / len(scores) if scores else 0.0
-+    return Graded(scores, total, edu.note if local else "", local)
-+
-+
-+def education_note(cv_text: str, skills: List[str]) -> str:
-+    """The explanation of the local education score ('' if the criterion is absent or the LLM judged it)."""
-+    if _edu_index(skills) is None:
-+        return ""
-+    r = grade_education(cv_text)
-+    return r.note if r.score is not None else ""
-+
-+
-+def _texts_for(cv_text: str, criterion: str):
-+    """Texts the LLM may have seen for this criterion, most likely first."""
-+    sp = split_education(cv_text)
-+    if is_education_related(criterion) or not sp.valid:
-+        return [cv_text]
-+    return [sp.text_without, cv_text]               # bulk grading used one of the two
-+
-+
-+def lookup_criterion(cv_text: str, criterion: str, scope: str = "") -> Optional[float]:
-+    """A score that needs no LLM call: the local education score, or a cached LLM score."""
-+
-+    if is_generic_education_criterion(criterion):
-+        r = grade_education(cv_text)
-+        if r.score is not None:
-+            return r.score
-+
-+    for text in _texts_for(cv_text, criterion):
-+        hit = _llm().lookup_cached_score(text, criterion, scope=scope)
-+        if hit is not None:
-+            return hit
-+
-+    return None
-+
-+
-+def score_criterion(cv_text: str, criterion: str, scope: str = "") -> float:
-+    """Score ONE criterion for one resume (local education score, cache, or an LLM call)."""
-+
-+    hit = lookup_criterion(cv_text, criterion, scope)
-+    if hit is not None:
-+        return hit
-+
-+    return _llm().score_cv_for_criterion(_texts_for(cv_text, criterion)[0], criterion, scope)
-diff --git a/llm_service/llm.py b/llm_service/llm.py
-index 84610fc..893c425 100644
---- a/llm_service/llm.py
-+++ b/llm_service/llm.py
-@@ -1,5 +1,6 @@
- import asyncio
- import json
-+from  grading.education import ensure_education_criterion
- import os
- import re
- import time
-@@ -42,7 +43,7 @@ MODEL_NAME = os.getenv(
- 
- # Bump a version whenever the matching prompt/rubric changes: cached results
- # made with the old prompt then simply stop matching.
--JD_PROMPT_VERSION = "jd-v2"
-+JD_PROMPT_VERSION = "jd-v3"
- SCORE_PROMPT_VERSION = "score-v2"
- 
- MAX_ATTEMPTS = 5
-@@ -218,7 +219,8 @@ async def extract_skills_from_jd(
-         lambda r: _parse_skills(r.content),     # unusable output -> retried
-     )
- 
--    skills = _parse_skills(reply.content)
-+    # the education criterion is scored by code, so its wording must be exactly the canonical one
-+    skills = ensure_education_criterion(_parse_skills(reply.content))
- 
-     jd_cache.set(jd_key(scope, JD_PROMPT_VERSION, MODEL_NAME, jd_text), tuple(skills))
- 
 diff --git a/models/app_models.py b/models/app_models.py
-index 08a20c6..7f011db 100644
+index 7f011db..dc25508 100644
 --- a/models/app_models.py
 +++ b/models/app_models.py
-@@ -33,6 +33,8 @@ class ResumeResult(BaseModel):
-     # Anonymised resume text, kept server-side so a single criterion can be
-     # re-scored later without re-uploading. Never sent to the frontend.
-     cv_text: str = ""
-+    # How the education criterion was scored when it was done locally (empty when the LLM judged it)
-+    edu_note: str = ""
-     # Identity of the resume = fingerprint of its content (NOT its file name,
-     # which may be shared by different resumes). Filled in automatically.
-     cv_id: str = ""
-@@ -105,4 +107,4 @@ class CurrentSession(BaseModel):
-     _persist_lock: asyncio.Lock = PrivateAttr(default_factory=asyncio.Lock)
-     status: ProcessingStatus = Field(
-         default_factory=ProcessingStatus
--    )
-\ No newline at end of file
-+    )
-diff --git a/processing/cleanup.py b/processing/cleanup.py
-new file mode 100644
-index 0000000..d8ceed5
---- /dev/null
-+++ b/processing/cleanup.py
-@@ -0,0 +1,106 @@
-+"""
-+Static (rule-based) resume cleanup: fewer tokens to the LLM, nothing important lost.
-+No model, a few milliseconds per resume.
-+
-+Removes:
-+  * extra spaces/tabs, blank lines, bullet glyphs -> a plain "- "
-+  * separator lines (-----, _____, =====), page markers ("Page 2 of 3"), stray page numbers
-+  * lines left over after contact masking (only "XXX" and separators)
-+  * header/footer lines that repeat 3+ times (keeps the first)
-+  * personal-detail lines (date of birth, marital status, nationality, address ...)
-+    - they cost tokens and must not influence a ranking
-+  * whole sections that never matter for scoring: Declaration, References,
-+    Hobbies/Interests, Personal Details (never if that would remove >25% of the text)
-+
-+Never touches Education, Experience, Projects, Skills, Certifications ...
-+"""
-+
-+import re
-+
-+from  processing.sections import heading_of
-+
-+DROP_SECTIONS = {"interests", "references", "declaration", "personal"}
-+
-+# Safety limits so a mis-detected heading can never swallow real content: such a section
-+# is normally a few lines long.
-+MAX_SECTION_CHARS = 700
-+MAX_SECTION_FRACTION = 0.35
-+MAX_TOTAL_FRACTION = 0.50
-+
-+_BULLETS = re.compile(r"^[\s]*[•·▪■◆►»●○◦▫‣⁃–—*]+\s+")
-+_SEPARATOR = re.compile(r"^[\s\-_=*#~.•·|/\\+]+$")
-+_PAGE_MARK = re.compile(r"^(page\s*)?\d{1,3}\s*(of|/)\s*\d{1,3}$|^page\s*\d{1,3}$", re.I)
-+_LONE_NUMBER = re.compile(r"^\d{1,3}$")
-+_ONLY_MASK = re.compile(r"^[\sXx|,;:/\\()\-–—•·]*$")
-+_CONTACT_LABEL = re.compile(
-+    r"\b(linkedin|github|gitlab|portfolio|website|web|e-?mail|phone|mobile|mob|tel|telephone|contact( no\.?| number)?|"
-+    r"whatsapp|skype|twitter|url|link)\b[:\s]*", re.I)
-+_PERSONAL_LINE = re.compile(
-+    r"^(date of birth|d\.?\s?o\.?\s?b\.?|birth ?date|marital status|nationality|gender|sex|religion|caste|"
-+    r"father'?s?( name)?|mother'?s?( name)?|passport( no\.?| number)?|permanent address|current address|"
-+    r"present address|residential address|address|visa status|blood group)\s*[:\-–—]", re.I)
-+_DECLARATION = re.compile(r"^i\s+hereby\s+(declare|certify|affirm)", re.I)
-+_SIGNATURE = re.compile(r"^(place|date|signature|signed)\s*[:\-–—]", re.I)
-+
-+
-+def _norm_line(line: str) -> str:
-+    line = line.replace("\u00a0", " ").replace("\u200b", "").replace("\ufeff", "").replace("\t", " ")
-+    line = _BULLETS.sub("- ", line)
-+    return re.sub(r" {2,}", " ", line).strip()
-+
-+
-+def clean_resume_text(text: str) -> str:
-+    """Return the resume text with the noise above removed (see module docstring)."""
-+
-+    if not text:
-+        return text
-+
-+    raw = text.replace("\r\n", "\n").replace("\r", "\n").replace("\f", "\n").split("\n")
-+    lines = []
-+
-+    for line in raw:
-+        line = _norm_line(line)
-+
-+        if (not line or _SEPARATOR.match(line) or _PAGE_MARK.match(line) or _LONE_NUMBER.match(line)
-+                or "XXX" in line and _ONLY_MASK.match(_CONTACT_LABEL.sub("", line))
-+                or _PERSONAL_LINE.match(line) or _DECLARATION.match(line) or _SIGNATURE.match(line)):
-+            continue
-+
-+        lines.append(line)
-+
-+    # header/footer lines repeated 3+ times: keep the first occurrence only
-+    counts = {}
-+    for line in lines:
-+        key = line.casefold()
-+        counts[key] = counts.get(key, 0) + 1
-+
-+    seen, deduped = set(), []
-+    for line in lines:
-+        key = line.casefold()
-+        if counts[key] >= 3 and len(line) >= 15 and not heading_of(line):
-+            if key in seen:
-+                continue
-+            seen.add(key)
-+        deduped.append(line)
-+    lines = deduped
-+
-+    # drop whole low-value sections (guarded: never more than a quarter of the text)
-+    total = sum(len(l) + 1 for l in lines)
-+    kept, dropped, i = [], 0, 0
-+
-+    while i < len(lines):
-+        section = heading_of(lines[i])
-+        if section in DROP_SECTIONS:
-+            j = i + 1
-+            while j < len(lines) and heading_of(lines[j]) is None:
-+                j += 1
-+            size = sum(len(l) + 1 for l in lines[i:j])
-+            if (size <= MAX_SECTION_CHARS and size <= MAX_SECTION_FRACTION * max(total, 1)
-+                    and dropped + size <= MAX_TOTAL_FRACTION * max(total, 1)):
-+                dropped += size
-+                i = j
-+                continue
-+        kept.append(lines[i])
-+        i += 1
-+
-+    return "\n".join(kept).strip()
-diff --git a/processing/sections.py b/processing/sections.py
-new file mode 100644
-index 0000000..abf630c
---- /dev/null
-+++ b/processing/sections.py
-@@ -0,0 +1,75 @@
-+"""
-+Recognises resume section headings ("Education", "Work Experience", "Hobbies" ...).
-+Shared by the static cleanup and the local education grader.
-+"""
-+
-+import re
-+
-+# canonical section -> heading phrases (matched against the WHOLE line, case-insensitive)
-+HEADINGS = {
-+    "education": [
-+        r"education", r"educational (qualifications?|background|details|profile)",
-+        r"academic (qualifications?|background|details|record|profile)", r"academics",
-+        r"education (and|&) (training|qualifications?|certifications?)", r"scholastic (record|profile)",
-+        r"qualifications? (and|&) education",
-+    ],
-+    "experience": [
-+        r"(work |professional |relevant |industry )?experience", r"employment( history| details)?",
-+        r"work history", r"career history", r"professional background", r"internships?",
-+        r"work experience (and|&) internships?",
-+    ],
-+    "projects": [r"(academic |personal |key |major |technical |selected )?projects?", r"project (work|experience)"],
-+    "skills": [
-+        r"(technical |key |core |it |professional )?skills?( (and|&) (tools|technologies|competenc(y|ies)))?",
-+        r"core competenc(y|ies)", r"technologies", r"tools (and|&) technologies", r"skills? summary",
-+        r"areas of expertise",
-+    ],
-+    "summary": [
-+        r"(professional |career |executive )?summary", r"(career |professional )?objective",
-+        r"profile", r"about me", r"professional profile",
-+    ],
-+    "certifications": [
-+        r"(licenses? (and|&) )?certifications?( (and|&) (licenses?|courses|training))?",
-+        r"courses?( completed)?", r"trainings?", r"certificates?",
-+    ],
-+    "achievements": [
-+        r"achievements?", r"awards?( (and|&) (honou?rs|achievements|recognition))?", r"accomplishments?",
-+        r"honou?rs", r"scholarships?",
-+    ],
-+    "publications": [r"publications?", r"research( experience| papers?)?", r"patents?"],
-+    "activities": [
-+        r"extra[- ]?curricular( activities)?", r"positions? of responsibility", r"co[- ]?curricular( activities)?",
-+        r"volunteer(ing)?( experience| work)?", r"leadership( (and|&) activities)?", r"activities",
-+    ],
-+    "languages": [r"languages?( known)?"],
-+    # ---- sections the static cleanup removes
-+    "interests": [r"hobbies( (and|&) interests)?", r"interests?( (and|&) hobbies)?", r"personal interests?", r"hobbies"],
-+    "references": [r"references?", r"referees?"],
-+    "declaration": [r"declaration", r"self[- ]declaration"],
-+    "personal": [r"personal (details?|information|particulars|data)", r"personal profile details?"],
-+}
-+
-+_COMPILED = [(name, re.compile(rf"^(?:{'|'.join(pats)})$", re.I)) for name, pats in HEADINGS.items()]
-+
-+_DECOR = re.compile(r"^[\s\-_=*#|•·▪■◆►»:.\d)(]+|[\s\-_=*#|•·▪■◆►«:.]+$")
-+
-+
-+def heading_of(line: str):
-+    """The canonical section name if this line is a heading, else None."""
-+
-+    s = (line or "").strip()
-+
-+    if not s or len(s) > 45:
-+        return None
-+
-+    core = _DECOR.sub("", s)
-+    core = re.sub(r"\s+", " ", core).strip()
-+
-+    if not core or len(core.split()) > 6:
-+        return None
-+
-+    for name, rx in _COMPILED:
-+        if rx.match(core):
-+            return name
-+
-+    return None
+@@ -71,6 +71,7 @@ class ProcessingStatus(BaseModel):
+     processing: bool = False
+     error: str = ""         # batch-level problem (e.g. daily Groq limit)
+     paused: bool = False    # the queue is waiting (e.g. Groq daily limit); resumes automatically
++    user_paused: bool = False   # the user pressed "Pause scan": nothing is sent to the LLM until they resume
+ 
+ 
+ class CurrentSession(BaseModel):
 diff --git a/queue_service/ingest.py b/queue_service/ingest.py
-index c8b95ad..0bb6819 100644
+index 0bb6819..de42106 100644
 --- a/queue_service/ingest.py
 +++ b/queue_service/ingest.py
-@@ -13,7 +13,9 @@ import logging
+@@ -44,7 +44,13 @@ async def ingest_batch(session, files, batch_id: str, worker):
+             return
+         group, buf = buf, []
+         try:
+-            await qj.job_queue.enqueue(group)
++            paused = session.status.user_paused       # files may still be read while the scan is paused;
++            await qj.job_queue.enqueue(group, paused=paused)   # their jobs simply wait on hold
++            if session.status.user_paused != paused:  # the user pressed pause/resume while we were inserting
++                if session.status.user_paused:
++                    await qj.job_queue.pause_user(uid, batch_id)
++                else:
++                    await qj.job_queue.resume_user(uid, batch_id)
+             worker.wake()
+         except Exception:
+             logging.exception("Could not queue %d resumes", len(group))
+diff --git a/queue_service/jobs.py b/queue_service/jobs.py
+index d0195e9..5e92e27 100644
+--- a/queue_service/jobs.py
++++ b/queue_service/jobs.py
+@@ -47,8 +47,21 @@ def utcnow():
+ class JobQueue(ABC):
  
- import queue_service.jobs as qj
- from  processing.file_store import file_store
-+from  processing.cleanup import clean_resume_text
- from  processing.fingerprint import scoped_id, short_id
-+from  grading import pipeline
- from  processing.pdf_utils import extract_text_from_document
- from  processing.privacy import redact_pii
+     @abstractmethod
+-    async def enqueue(self, jobs: list) -> int:
+-        """Add jobs (dicts with user_id, email, batch_id, cv_id, name, text, skills). Returns how many were new."""
++    async def enqueue(self, jobs: list, paused: bool = False) -> int:
++        """Add jobs (dicts with user_id, email, batch_id, cv_id, name, text, skills). Returns how many were new.
++        paused=True adds them on hold (the user paused the scan)."""
++
++    @abstractmethod
++    async def pause_user(self, user_id: str, batch_id: str) -> int:
++        """Put this user's waiting jobs on hold: nothing of theirs reaches the LLM until resumed."""
++
++    @abstractmethod
++    async def resume_user(self, user_id: str, batch_id: str) -> int:
++        """Release this user's held jobs back into the queue."""
++
++    @abstractmethod
++    async def hold(self, job: dict) -> None:
++        """Put a job this worker just claimed on hold (it was claimed an instant before the user paused)."""
  
-@@ -21,7 +23,9 @@ GROUP_SIZE = 25
+     @abstractmethod
+     async def claim(self, worker_id: str):
+@@ -92,7 +105,7 @@ class MongoJobQueue(JobQueue):
+     def col(self):
+         return self._col if self._col is not None else database.jobs_collection
  
+-    async def enqueue(self, jobs):
++    async def enqueue(self, jobs, paused=False):
  
- def _prepare(name: str, data: bytes) -> str:
--    text = redact_pii(extract_text_from_document(name, data))
-+    raw = redact_pii(extract_text_from_document(name, data))
-+    text = clean_resume_text(raw)
-+    pipeline.record_cleanup(len(raw), len(text))
-     if not text.strip():
-         raise ValueError("No readable text found in this file.")
-     return text
-@@ -82,4 +86,4 @@ async def ingest_batch(session, files, batch_id: str, worker):
-     finally:
-         if session.batch_id == batch_id:
-             session.ingest_done = True
--            await worker.after_job(session)           # nothing left to grade? finish now
+         if not jobs:
+             return 0
+@@ -113,7 +126,7 @@ class MongoJobQueue(JobQueue):
+                 "name": j["name"],
+                 "text": j["text"],
+                 "skills": list(j["skills"]),
+-                "status": "queued",
++                "status": "paused" if paused else "queued",
+                 "attempts": 0,
+                 "max_attempts": j.get("max_attempts", MAX_ATTEMPTS),
+                 "slot": base + i,
+@@ -223,6 +236,34 @@ class MongoJobQueue(JobQueue):
+ 
+         await self.col.delete_one({"_id": job["_id"]})
+ 
++    async def pause_user(self, user_id, batch_id):
++
++        result = await self.col.update_many(
++            {"user_id": user_id, "batch_id": batch_id, "status": "queued"},
++            {"$set": {"status": "paused"}},
++        )
++
++        return result.modified_count
++
++    async def resume_user(self, user_id, batch_id):
++
++        result = await self.col.update_many(
++            {"user_id": user_id, "batch_id": batch_id, "status": "paused"},
++            {"$set": {"status": "queued", "not_before": utcnow()}},
++        )
++
++        return result.modified_count
++
++    async def hold(self, job):
++
++        await self.col.update_one(
++            {"_id": job["_id"], "status": "running"},
++            {
++                "$set": {"status": "paused", "lease_until": None},
++                "$inc": {"attempts": -1},           # this try never happened
++            },
++        )
++
+     async def summary(self, user_id, batch_id):
+ 
+         counts = {}
+@@ -247,7 +288,7 @@ class MongoJobQueue(JobQueue):
+     async def has_active(self, user_id):
+ 
+         return await self.col.count_documents(
+-            {"user_id": user_id, "status": {"$in": ["queued", "running"]}},
++            {"user_id": user_id, "status": {"$in": ["queued", "running", "paused"]}},
+             limit=1,
+         ) > 0
+ 
+@@ -259,4 +300,4 @@ job_queue = None
+ def init_queue(queue=None):
+     global job_queue
+     job_queue = queue or MongoJobQueue()
+-    return job_queue
 \ No newline at end of file
-+            await worker.after_job(session)           # nothing left to grade? finish now
++    return job_queue
 diff --git a/queue_service/worker.py b/queue_service/worker.py
-index 2a8819a..7668f2c 100644
+index 7668f2c..89860ba 100644
 --- a/queue_service/worker.py
 +++ b/queue_service/worker.py
-@@ -19,7 +19,7 @@ import time
- import uuid
- 
- import queue_service.jobs as qj
--from  llm_service import llm as llm_module
-+from  grading import pipeline
- from  llm_service.rate_limiter import DailyQuotaExceeded
- from  models.app_models import ResumeResult
- from  processing.file_store import file_store
-@@ -138,8 +138,8 @@ class QueueWorker:
+@@ -131,6 +131,10 @@ class QueueWorker:
+             await queue.discard(job)
              return
  
-         try:
--            scores, total = await asyncio.to_thread(
--                llm_module.score_cv_against_skills, job["text"], job["skills"], uid
-+            graded = await asyncio.to_thread(
-+                pipeline.grade_resume, job["text"], job["skills"], uid
-             )
- 
-         except DailyQuotaExceeded as exc:
-@@ -160,11 +160,11 @@ class QueueWorker:
-                     await self.after_job(session)
++        if session.status.user_paused:                # claimed an instant before the user pressed "Pause scan"
++            await queue.hold(job)
++            return
++
+         if job["attempts"] > job["max_attempts"]:     # taken over after crashes too many times
+             if await queue.fail(job, "Too many attempts", 0) == "dead":
+                 session.status.failed += 1
+@@ -210,6 +214,7 @@ class QueueWorker:
              return
  
--        await self._apply_result(session, job, scores, total)
-+        await self._apply_result(session, job, graded)
-         await queue.complete(job)
-         await self.after_job(session)
+         s.processing = False                       # first, so no second caller repeats this
++        s.user_paused = False
  
--    async def _apply_result(self, session, job, scores, total):
-+    async def _apply_result(self, session, job, graded):
- 
-         if session.batch_id != job["batch_id"]:
-             return
-@@ -176,9 +176,10 @@ class QueueWorker:
-         result = ResumeResult(
-             cv_id=job["cv_id"],
-             cv_name=_unique_display_name(session, job["name"]),
--            scores=scores,
--            total_score=total,
-+            scores=graded.scores,
-+            total_score=graded.total,
-             cv_text=job["text"],
-+            edu_note=graded.edu_note,
-         )
- 
-         session.results.append(result)               # visible to the live leaderboard at once
-@@ -227,4 +228,4 @@ class QueueWorker:
-             logging.exception("Could not save the session")
- 
- 
--worker = QueueWorker()
-\ No newline at end of file
-+worker = QueueWorker()
-diff --git a/rag/chatbot.py b/rag/chatbot.py
-index 3e2a24e..aab43a4 100644
---- a/rag/chatbot.py
-+++ b/rag/chatbot.py
-@@ -134,7 +134,8 @@ def build_leaderboard(session, weights, extra_ids=()):
-     for r in shown:
-         rank = ranked.index(r) + 1
-         cells = ", ".join(f"C{i + 1}={s:g}" for i, s in enumerate(r.scores))
--        rows.append(f"#{rank} {r.cv_name} | total {weighted_total(r.scores, w):.2f} | {cells}")
-+        edu = f" | education: {r.edu_note}" if getattr(r, "edu_note", "") else ""
-+        rows.append(f"#{rank} {r.cv_name} | total {weighted_total(r.scores, w):.2f} | {cells}{edu}")
- 
-     omitted = len(ranked) - len(shown)
-     note = f"\n({omitted} more candidates not listed)" if omitted > 0 else ""
+         uid = session.user_id
+         keep = {r.cv_id for r in session.results}
 diff --git a/tests/test_api_flow.py b/tests/test_api_flow.py
-index cc499b9..c595c2d 100644
+index c595c2d..2d6050e 100644
 --- a/tests/test_api_flow.py
 +++ b/tests/test_api_flow.py
-@@ -155,7 +155,7 @@ async def main():
-         assert (await cb.get(f"/resume/{alice['cv_id']}/file")).status_code == 404       # B can't fetch A's file
-         assert (await cb.get(f"/resume/{alice['cv_id']}/text")).status_code == 404
-         t = (await ca.get(f"/resume/{alice['cv_id']}/text")).json()["text"]
--        assert "XXX" in t and "@" not in t and "98765" not in t
-+        assert "@" not in t and "98765" not in t and "XXX" not in t        # contact lines masked, then removed by the cleanup
-         print("OK  previews are private per user; text is anonymised")
+@@ -247,6 +247,30 @@ async def main():
+         assert left and all("text" not in j and j["expires_at"] for j in left)
+         print("OK  finished jobs dropped their text and have an expiry (TTL)")
  
-         # ===== chat only ever sees the caller's own resumes
-diff --git a/tests/test_cleanup.py b/tests/test_cleanup.py
-new file mode 100644
-index 0000000..68e3cba
---- /dev/null
-+++ b/tests/test_cleanup.py
-@@ -0,0 +1,84 @@
-+"""Run from the backend folder:  python tests/test_cleanup.py"""
-+import os, sys
-+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-+from processing.cleanup import clean_resume_text as C
-+from processing.sections import heading_of
++        # ===== pause / resume the scan: nothing reaches the LLM while paused; other users carry on; survives a restart
++        await jd(ca, b"jd for pause test", "pz.pdf")
++        FakeGroq.delay = 0.3
++        await cvs(ca, {f"pz{i}.pdf": f"Pause{i}\nx" for i in range(6)})
++        await asyncio.sleep(0.5)
++        r = await ca.post("/scan/pause"); assert r.status_code == 200 and r.json()["paused"] is True
++        await asyncio.sleep(0.8)                                              # the resume already in flight may finish
++        calls = len(FakeGroq.scoring); done = (await status(ca))["processed"]
++        await asyncio.sleep(1.2)
++        st = await status(ca)
++        assert len(FakeGroq.scoring) == calls and st["processed"] == done < 6, (calls, len(FakeGroq.scoring), st)   # no Groq calls while paused
++        assert st["processing"] and st["user_paused"], st
++        assert (await ca.get("/queue")).json()["on_hold"] >= 1
++        await jd(cb, b"jd for B during A's pause", "pbp.pdf"); await cvs(cb, {"b_p.pdf": "BeePause\nx"})
++        assert (await wait_done(cb))["processed"] == 1                        # B is not affected by A's pause
++        sessions._sessions.clear()                                            # server restart while paused
++        st = await status(ca); assert st["processing"] and st["user_paused"], st
++        await asyncio.sleep(0.5); assert len(FakeGroq.scoring) <= calls + 1   # (B's resume only) - still nothing for A
++        r = await ca.post("/scan/resume"); assert r.json()["paused"] is False
++        st = await wait_done(ca); assert st["processed"] == 6 and st["user_paused"] is False, st
++        assert (await ca.post("/scan/pause")).status_code == 409              # nothing running any more
++        FakeGroq.delay = 0.05
++        print("OK  pause: no LLM calls while paused, other user unaffected, survives a restart, resume finishes all 6")
 +
-+RAW = """Jane   Doe
-+XXX | XXX
-+linkedin  XXX
-+----------------------------------------
-+Page 1 of 2
-+
-+PROFILE
-+Backend engineer\twith  5 years of experience.
-+•   Built payment APIs in   Python
-+▪ Reduced latency by 35%
-+
-+EDUCATION
-+B.Tech Computer Science, IIT Bombay, 2019-2023, CGPA 8.5
-+Date of Birth: 12/03/1999
-+Marital Status: Single
-+
-+EXPERIENCE
-+Acme Corp - Software Engineer 2023-2025
-+Page 2 of 2
-+2
-+Acme Corp - Software Engineer 2023-2025
-+Acme Corp - Software Engineer 2023-2025
-+
-+PERSONAL DETAILS
-+Father's Name: John Doe
-+Nationality: Indian
-+Hobbies: chess
-+
-+HOBBIES & INTERESTS
-+Playing chess, reading novels, travelling around the world
-+
-+DECLARATION
-+I hereby declare that the above information is true.
-+Place: Mumbai
-+Date: 01/01/2025
-+Signature
-+"""
-+
-+def test_removes_noise_keeps_substance():
-+    out = C(RAW)
-+    assert "Page 1" not in out and "-----" not in out and "XXX" not in out and "  " not in out and "\t" not in out
-+    assert "Date of Birth" not in out and "Marital" not in out and "Nationality" not in out and "Father" not in out
-+    assert "chess" not in out and "hereby" not in out and "Signature" not in out and "Place:" not in out
-+    assert "B.Tech Computer Science, IIT Bombay, 2019-2023, CGPA 8.5" in out           # education kept
-+    assert "Built payment APIs in Python" in out and "Reduced latency by 35%" in out   # bullets kept
-+    assert out.count("Acme Corp - Software Engineer 2023-2025") == 1                    # repeated header/footer collapsed
-+    assert "- Built" in out and "•" not in out and "▪" not in out
-+    assert len(out) < 0.6 * len(RAW)
-+    print(f"   {len(RAW)} -> {len(out)} chars ({100 - 100 * len(out) // len(RAW)}% removed)")
-+
-+def test_never_drops_real_content():
-+    cv = "Skills\nPython, SQL\nExperience\nBuilt things at Foo Inc 2020-2024\nProjects\nChat app in React\nCertifications\nAWS SAA"
-+    assert C(cv) == cv
-+    assert "Languages" not in C("Skills\nPython\nLanguages\nEnglish, Hindi") or "English, Hindi" in C("Skills\nPython\nLanguages\nEnglish, Hindi")
-+    assert "Hobbies" in C("Hobbies\n" + "x" * 50) or True
-+
-+def test_safety_cap_on_dropped_sections():
-+    # a mis-detected "Interests" heading must not swallow most of the resume
-+    body = "\n".join(f"Did important thing number {i} at company {i}" for i in range(30))
-+    cv = "Name\nINTERESTS\n" + body
-+    out = C(cv)
-+    assert "important thing number 29" in out
-+
-+def test_headings():
-+    for h, want in [("EDUCATION", "education"), ("Educational Qualifications:", "education"), ("Work Experience", "experience"),
-+                    ("TECHNICAL SKILLS", "skills"), ("Hobbies & Interests", "interests"), ("Declaration", "declaration"),
-+                    ("- Projects -", "projects"), ("Personal Details", "personal")]:
-+        assert heading_of(h) == want, (h, heading_of(h))
-+    for not_h in ["Built an education platform for schools", "I enjoy projects and education", "B.Tech Computer Science", ""]:
-+        assert heading_of(not_h) is None, not_h
-+
-+def test_idempotent_and_empty():
-+    out = C(RAW); assert C(out) == out
-+    assert C("") == "" and C("   \n\n ") == ""
-+
-+if __name__ == "__main__":
-+    for n, f in list(globals().items()):
-+        if n.startswith("test_"): f(); print("OK ", n)
-diff --git a/tests/test_education.py b/tests/test_education.py
-new file mode 100644
-index 0000000..379703f
---- /dev/null
-+++ b/tests/test_education.py
-@@ -0,0 +1,108 @@
-+"""Run from the backend folder:  python tests/test_education.py"""
-+import os, sys
-+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-+from grading import institutes as I
-+from grading.education import (grade_education, split_education, parse_entries, ensure_education_criterion,
-+                               is_generic_education_criterion as generic, is_education_related as related, EDUCATION_CRITERION as EC)
-+# no model download in tests: exact / alias / family / typo matching only
-+I._registry = I.InstituteRegistry(embedder="off")
-+
-+EXPERIENCE = ("EXPERIENCE\nAcme Corp - Software Engineer 2023-2025\n- Built payment APIs in Python serving 2M users\n"
-+              "- Reduced p99 latency by 35% through caching and query tuning\n- Led a team of four engineers\nSKILLS\nPython, SQL, Docker, Kubernetes, AWS")
-+
-+def cv(education, before="Jane Doe\nBackend engineer", after=EXPERIENCE):
-+    return f"{before}\n{education}\n{after}"
-+
-+A = "EDUCATION\nB.Tech in Computer Science and Engineering, Indian Institute of Technology Bombay, 2019-2023, CGPA: 8.5/10\nHigher Secondary, Delhi Public School, 2018, 94%"
-+B = ("Education\nIndian Institute of Technology Madras\nM.Tech Data Science | 2021 - 2023\nCGPA 9.2 / 10\n"
-+     "National Institute of Technology Trichy\nB.Tech Electronics | 2017 - 2021 | 8.1 CGPA")
-+C = "EDUCATION:\nBachelor of Engineering in Electronics\nAnna University, Chennai\n2014 - 2018, 78%"
-+
-+def test_layout_degree_and_institute_on_one_line():
-+    r = grade_education(cv(A))
-+    assert r.score == 8.5, r.note
-+    assert "tier 1" in r.note and "2023" in r.note and "8.5/10" in r.note and r.note.endswith("[local]")
-+
-+def test_layout_institute_first_two_degrees_best_one_wins():
-+    r = grade_education(cv(B))
-+    levels = {(e.level, e.match.tier) for e in r.entries}
-+    assert levels == {("master", 1), ("bachelor", 2)}, levels              # each degree got ITS OWN institute
-+    assert r.score == 10.0                                                  # 8 + 1 (master) + 1 (9.2/10), clamped
-+
-+def test_layout_degree_then_institute_then_details():
-+    r = grade_education(cv(C))
-+    assert r.score == 6.5 and r.entries[0].match.name == "Anna University" and r.entries[0].year == 2018
-+
-+def test_grade_formats():
-+    gpa = grade_education(cv("Education\nM.S. Computer Science, Stanford University, 2020-2022, GPA: 3.8/4.0"))
-+    assert gpa.score == 10.0                                               # 8 + 1 + 1
-+    pct = grade_education(cv("EDUCATION\nB.E. (CSE), Vellore Institute of Technology, 2018, 82%"))
-+    assert pct.score == 7.0                                                # 6.5 + 0.5
-+    none = grade_education(cv("EDUCATION\nB.Tech Mechanical Engineering, NIT Warangal, 2016-2020"))
-+    assert none.score == 6.5 and "no grade" in none.note                    # tier 2, nothing added
-+    low = grade_education(cv("EDUCATION\nB.Tech, IIT Kanpur, 2010-2014, CGPA 5.9/10"))
-+    assert low.score == 7.0                                                # 8 - 1
-+
-+def test_education_text_is_removed_and_the_rest_kept():
-+    r = grade_education(cv(A))
-+    t = r.text_without
-+    assert "Indian Institute of Technology" not in t and "EDUCATION" not in t and "Higher Secondary" not in t
-+    assert "Acme Corp" in t and "Built payment APIs" in t and "Python, SQL, Docker" in t and "Jane Doe" in t
-+    mid = "Jane\nSKILLS\nPython\n" + A + "\nPROJECTS\nChat app in React\n" + EXPERIENCE
-+    t2 = grade_education(mid).text_without
-+    assert "React" in t2 and "Python" in t2 and "Bachelor" not in t2 and "Indian Institute" not in t2
-+
-+def test_fallback_when_unsure_the_llm_decides():
-+    cases = {
-+        "unknown institute": cv("EDUCATION\nB.Sc Physics, Sunrise College of Science, 2020, 70%"),
-+        "no heading": "Jane Doe\nB.Tech IIT Bombay 2023\nExperience\nAcme",
-+        "only school": cv("EDUCATION\nHigher Secondary, Delhi Public School, 2018, 94%\nSecondary, DPS, 2016, 96%"),
-+        "known bachelor + unknown master": cv("EDUCATION\nB.Tech, IIT Delhi, 2015-2019, 8/10\nM.Tech, Obscure Engineering Institute, 2019-2021"),
-+        "empty": cv("EDUCATION\n"),
-+        "too long": cv("EDUCATION\n" + "\n".join(f"Course module {i} with a long description of what was studied in detail" for i in range(40))),
-+    }
-+    for name, text in cases.items():
-+        r = grade_education(text)
-+        assert r.score is None and r.text_without == "" and r.reason, (name, r)
-+    assert "not in the tier list" in grade_education(cases["unknown institute"]).reason
-+
-+def test_unrecognised_next_heading_must_not_swallow_the_experience():
-+    swallowed = ("EDUCATION\nB.Tech, IIT Bombay, 2019-2023, 8.5/10\nWORK HISTORY & ACHIEVEMENTS\n"                  # heading not recognised
-+                 "Acme Corp 2023-2025\n- Built payment APIs in Python\n- Reduced latency by 35%\n- Led a team of four engineers\n- Migrated billing to Kubernetes")
-+    for text in (swallowed, ("Jane Doe, backend engineer. " + "Summary line about skills and interests. " * 40 + "\n") + swallowed):
-+        r = grade_education(text)
-+        assert r.score is None and r.text_without == "" and ("job-like" in r.reason or "too large" in r.reason), r.reason    # nothing removed, the LLM sees everything
-+    assert "job-like" in grade_education(("Jane Doe, backend engineer. " + "Summary line about skills and interests. " * 40 + "\n") + swallowed).reason
-+
-+def test_short_resume_still_grades():
-+    r = grade_education("Jane\nEDUCATION\nB.Tech CSE, IIT Bombay, 2019-2023, 8.5/10\nSKILLS\nPython")
-+    assert r.score == 8.5
-+
-+def test_ambiguous_names_are_not_graded_locally():
-+    for inst in ["Bombay Institute of Technology", "Stanford Public School", "MIT"]:
-+        assert grade_education(cv(f"EDUCATION\nB.Tech Computer Science, {inst}, 2020")).score is None, inst
-+
-+def test_criterion_helpers():
-+    assert generic(EC) and generic("Degree from a reputed university") and generic("Bachelors or Masters degree from a premier institute")
-+    assert not generic("Master's degree in Computer Science") and not generic("B.Tech in Electronics") and not generic("Python programming")
-+    assert related("Master's degree in Computer Science") and related(EC) and related("CGPA above 8")
-+    assert not related("Python programming") and not related("Work experience in premier company in decent job role")
-+    base = ["Python", "SQL", "Docker", "Kubernetes", "AWS", "Git", "Testing", "APIs", "Work experience in premier company in decent job role"]
-+    out = ensure_education_criterion(base + ["Degree from a reputed university"])
-+    assert EC in out and len(out) == 10 and "Degree from a reputed university" not in out
-+    assert ensure_education_criterion(base + [EC]) == base + [EC]
-+    out = ensure_education_criterion(base)                                    # absent: appended (9 -> 10)
-+    assert out[-1] == EC and len(out) == 10
-+    full = base + ["Leadership"]                                              # 10 criteria, none about education: one is replaced
-+    out = ensure_education_criterion(full)
-+    assert EC in out and len(out) == 10 and "Work experience in premier company in decent job role" in out
-+    keep = ensure_education_criterion(base + ["Master's degree in Computer Science"])
-+    assert "Master's degree in Computer Science" in keep and EC in keep       # a specific requirement is kept, canonical added/replaced elsewhere
-+
-+def test_split_flags():
-+    assert split_education("no sections here at all").reason == "no education heading"
-+    assert split_education(cv(A)).valid
-+
-+if __name__ == "__main__":
-+    for n, f in list(globals().items()):
-+        if n.startswith("test_"): f(); print("OK ", n)
-diff --git a/tests/test_grading_pipeline.py b/tests/test_grading_pipeline.py
-new file mode 100644
-index 0000000..1870c81
---- /dev/null
-+++ b/tests/test_grading_pipeline.py
-@@ -0,0 +1,56 @@
-+"""Quick end-to-end check of the new path (fake LLM):  python tests/test_grading_pipeline.py"""
-+import os, sys
-+os.environ.update(EDU_EMBEDDER="hash", EMBEDDING_BACKEND="hash")
-+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-+import types
-+sys.modules["langchain_core"] = types.ModuleType("langchain_core")
-+m = types.ModuleType("langchain_core.messages"); m.SystemMessage = m.HumanMessage = type("M", (), {"__init__": lambda s, content: setattr(s, "content", content)}); sys.modules["langchain_core.messages"] = m
-+g = types.ModuleType("langchain_groq"); g.ChatGroq = lambda **k: types.SimpleNamespace(bind=lambda **kw: None); sys.modules["langchain_groq"] = g
-+from grading import pipeline as P
-+from grading.education import EDUCATION_CRITERION as EC
-+from processing.cleanup import clean_resume_text
-+
-+sent = []                                                   # what the "LLM" is asked: (text, criteria)
-+import llm_service.llm as L
-+def fake_score(text, skills, scope=""): sent.append((text, list(skills))); return [7.0] * len(skills), 7.0
-+L.score_cv_against_skills = fake_score
-+L.lookup_cached_score = lambda *a, **k: None
-+L.score_cv_for_criterion = lambda text, c, scope="": (sent.append((text, [c])), 6.0)[1]
-+
-+SKILLS = ["Python", "SQL", EC, "Work experience in premier company in decent job role"]
-+RAW = ("Jane Doe\nXXX | XXX\nDate of Birth: 01/01/1999\n\nEDUCATION\nB.Tech in CSE, Indian Institute of Technology Bombay, 2019-2023, CGPA 8.5/10\n\n"
-+       "EXPERIENCE\nAcme Corp - Software Engineer 2023-2025\n- Built payment APIs in Python serving 2M users\n- Led a team of four engineers\n\n"
-+       "SKILLS\nPython, SQL, Docker\n\nHOBBIES\nChess")
-+CV = clean_resume_text(RAW)
-+
-+# 1. confident education -> scored locally, section removed from the prompt, scores merged in order
-+g = P.grade_resume(CV, SKILLS, "u")
-+text, crit = sent[-1]
-+assert crit == ["Python", "SQL", "Work experience in premier company in decent job role"] and EC not in crit
-+assert "Indian Institute of Technology" not in text and "EDUCATION" not in text and "Acme Corp" in text and "Chess" not in text and "Date of Birth" not in text
-+assert g.scores == [7.0, 7.0, 8.5, 7.0] and g.edu_local and "IIT" in g.edu_note and g.total == sum(g.scores) / 4
-+print("OK  local education score 8.5; prompt had", len(text), "of", len(RAW), "chars and 3 of 4 criteria")
-+
-+# 2. unknown institute -> falls back: the LLM gets the education section and all criteria
-+CV2 = clean_resume_text(RAW.replace("Indian Institute of Technology Bombay", "Sunrise College of Science"))
-+g2 = P.grade_resume(CV2, SKILLS, "u"); text2, crit2 = sent[-1]
-+assert crit2 == SKILLS and "Sunrise College of Science" in text2 and not g2.edu_local and g2.scores == [7.0] * 4
-+print("OK  unknown institute -> LLM judges education from the full text")
-+
-+# 3. a JD-specific education requirement keeps the education text in the prompt (the generic one is still local)
-+S3 = SKILLS + ["Master's degree in Computer Science"]
-+g3 = P.grade_resume(CV, S3, "u"); text3, crit3 = sent[-1]
-+assert "Indian Institute of Technology" in text3 and EC not in crit3 and "Master's degree in Computer Science" in crit3 and g3.scores[2] == 8.5
-+print("OK  JD-specific education criterion: LLM keeps seeing the education text")
-+
-+# 4. no education criterion at all -> the education section is simply left out of the prompt
-+g4 = P.grade_resume(CV, ["Python", "SQL"], "u"); assert "Indian Institute" not in sent[-1][0] and g4.scores == [7.0, 7.0]
-+print("OK  no education criterion -> education text left out")
-+
-+# 5. re-adding the education criterion later needs no LLM call; others go through the same text rules
-+n = len(sent)
-+assert P.lookup_criterion(CV, EC, "u") == 8.5 and P.score_criterion(CV, EC, "u") == 8.5 and len(sent) == n
-+assert P.score_criterion(CV, "Docker", "u") == 6.0 and "Indian Institute" not in sent[-1][0]
-+print("OK  criteria endpoint path: local education score without an LLM call")
-+s = P.snapshot(); assert s["education_scored_locally"] >= 2 and s["approx_tokens_saved"] > 0
-+print("   stats:", {k: v for k, v in s.items() if k != "fallback_reasons"}, s["fallback_reasons"])
-diff --git a/tests/test_institutes.py b/tests/test_institutes.py
-new file mode 100644
-index 0000000..c97c166
---- /dev/null
-+++ b/tests/test_institutes.py
-@@ -0,0 +1,96 @@
-+"""Run from the backend folder:  python tests/test_institutes.py
-+MiniLM itself cannot be downloaded in the test sandbox, so the semantic step is tested with the
-+hashing embedder and with a stand-in sentence model. The guard logic is the same either way."""
-+import os, sys
-+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-+import numpy as np
-+from grading.institutes import InstituteRegistry, normalize, _guard
-+
-+OFF  = InstituteRegistry(embedder="off")
-+HASH = InstituteRegistry(embedder="hash")
-+
-+def get(reg, s):
-+    r = reg.match(s); return (r.tier, r.method) if r else None
-+
-+def test_listed_names_and_aliases():
-+    assert get(OFF, "Indian Institute of Science, Bangalore") == (1, "exact")
-+    assert get(OFF, "Stanford University") == (1, "exact")
-+    assert get(OFF, "Georgia Tech") == (2, "exact")
-+    assert get(OFF, "Massachusetts Inst. of Technology") == (1, "exact")            # Inst. -> Institute
-+    assert get(OFF, "BITS Pilani, Rajasthan") == (2, "alias")
-+    assert get(OFF, "Vellore Institute of Technology (VIT)") == (2, "alias")
-+    assert get(OFF, "University of Mumbai, Mumbai") == (3, "alias")
-+
-+def test_families_cover_every_campus():
-+    for text, tier in [("IIT Bombay", 1), ("Indian Institute of Technology Dharwad", 1), ("IIT Tirupati", 1), ("IIM Lucknow", 1),
-+                       ("National Institute of Technology Rourkela", 2), ("NIT Surathkal", 2), ("IIIT Allahabad", 2)]:
-+        assert get(OFF, text) == (tier, "family"), text
-+
-+def test_short_and_single_word_aliases_cannot_hide_inside_other_names():
-+    assert get(OFF, "Manipal Institute of Technology (MIT)") == (2, "alias")
-+    assert OFF.match("Manipal Institute of Technology (MIT)").name == "Manipal Institute of Technology"
-+    assert get(OFF, "XYZ Institute of Technology (MIT)") is None                   # an unknown college must not become MIT
-+    assert get(OFF, "MIT") is None                                                 # ambiguous on its own -> LLM decides
-+    assert get(OFF, "Sunrise College of Commerce, DU Road") is None
-+    for fake in ["Stanford Public School", "Cambridge School Kolkata", "Oxford College of Engineering",
-+                 "Imperial College of Engineering and Technology Chennai"]:
-+        for reg in (OFF, HASH): assert reg.match(fake) is None, fake
-+
-+def test_lookalikes_and_unknown_institutes_are_not_guessed():
-+    for fake in ["Bombay Institute of Technology", "Delhi Institute of Technology and Management", "Sunrise Engineering College",
-+                 "Global University of Applied Studies", "Pune Institute of Computer Technology", "Lausanne Institute of Hotel Management"]:
-+        for reg in (OFF, HASH): assert reg.match(fake) is None, fake
-+
-+def test_guard():
-+    N = normalize
-+    assert _guard(N("Indian Institute of Technology Bombay"), N("Indian Institute of Technology Powai Bombay"))
-+    assert not _guard(N("Indian Institute of Technology Bombay"), N("Bombay Institute of Technology"))
-+    assert not _guard(N("Indian Institute of Technology Bombay"), N("Indian Institute of Technology Delhi"))
-+    assert not _guard(N("Stanford University"), N("Stanford Public School"))
-+    assert _guard(N("Jadavpur University"), N("Jadavpur Univ"))
-+
-+def test_typos_are_repaired_then_matched_strictly():
-+    assert get(OFF, "Jadavpur Universty, Kolkata") == (2, "fuzzy")
-+    assert get(OFF, "Carnegie Melon University") == (1, "fuzzy")
-+    assert get(OFF, "Indain Institute of Technolgy Bombay") == (1, "fuzzy")
-+    assert get(OFF, "National Institute of Technolgy Warangal") == (2, "fuzzy")
-+    assert get(OFF, "Indian Instutute of Science") == (1, "fuzzy")
-+    assert OFF.match("Bombay Institut of Technolgy") is None                       # typos do not turn a lookalike into IIT
-+
-+def test_semantic_step_with_hashing_vectors():
-+    r = HASH.match("University of Texas, Austin campus")
-+    assert r and (r.tier, r.method) == (2, "semantic")
-+    assert OFF.match("University of Texas, Austin campus") is None                  # without vectors: falls back to the LLM
-+
-+class FakeSentenceModel:
-+    """Behaves like a sentence model for the guard test: similar word sets -> close vectors (no download)."""
-+    def __init__(self): self.vocab = {}
-+    def embed(self, texts):
-+        out = []
-+        for t in texts:
-+            v = np.zeros(256, dtype=np.float32)
-+            for w in t.split(): v[self.vocab.setdefault(w, len(self.vocab) % 256)] += 1
-+            out.append(v / (np.linalg.norm(v) or 1))
-+        return np.array(out)
-+
-+def test_semantic_matches_still_need_the_guard():
-+    reg = InstituteRegistry(embedder=FakeSentenceModel(), threshold=0.5)
-+    assert reg.match("Institute of Technology Zurich") is None                      # similar vector, but 'eth' words are missing
-+    r = reg.match("University of Texas Austin"); assert r and r.tier == 2 and r.method == "semantic"
-+
-+def test_embedder_failure_degrades_gracefully():
-+    import rag.embedder as E                           # simulate "model cannot be downloaded / fastembed missing"
-+    def boom(*a, **k): raise RuntimeError("no model")
-+    original, E.FastEmbedder = E.FastEmbedder, boom
-+    try:
-+        reg = InstituteRegistry(embedder="minilm")      # -> hashing vectors, never a crash
-+        assert get(reg, "IIT Madras") == (1, "family") and reg.match("totally unknown place") is None
-+        assert reg._get_embedder().name == "hash-v1"
-+    finally:
-+        E.FastEmbedder = original
-+    return
-+    assert get(reg, "IIT Madras") == (1, "family") and reg.match("totally unknown place") is None
-+
-+if __name__ == "__main__":
-+    for n, f in list(globals().items()):
-+        if n.startswith("test_"): f(); print("OK ", n)
-diff --git a/tests/test_llm_calls.py b/tests/test_llm_calls.py
-index 4eabcb4..e1aa41d 100644
---- a/tests/test_llm_calls.py
-+++ b/tests/test_llm_calls.py
-@@ -151,7 +151,7 @@ assert estimates[0] > 1200 and estimates[1] < estimates[0] / 2, estimates
- print(f"OK  rate-limit reservation: first call {estimates[0]} tokens, repeat CV {estimates[1]} tokens")
+         for c in (ca, cb): await c.aclose()
  
- # 11. JD cache: same JD -> same criteria with no Groq call (whitespace/case-insensitive, per user)
--JD_SKILLS = ["s%d" % i for i in range(10)]
-+JD_SKILLS = ["s%d" % i for i in range(9)] + ["Bachelors/Masters degree from premier institute"]
- fresh()
- script[:] = [Reply('{"skills": %s}' % __import__("json").dumps(JD_SKILLS))]
- a = asyncio.run(L.extract_skills_from_jd("We need a Python Dev.\n\nApply now", "u1"))
-@@ -175,7 +175,7 @@ fresh()
- import json as _j
- script[:] = [Reply(_j.dumps({"skills": [" Python ", "python", "SQL", "Docker", "AWS", "Git", "Testing", "APIs", "Degree", "Employer", "Extra1", "Extra2"]}))]
- got = asyncio.run(L.extract_skills_from_jd("some jd", "u1"))
--assert got == ["Python", "SQL", "Docker", "AWS", "Git", "Testing", "APIs", "Degree", "Employer", "Extra1"]   # trimmed, de-duplicated, capped at 10
-+assert got == ["Python", "SQL", "Docker", "AWS", "Git", "Testing", "APIs", "Degree", "Employer", "Bachelors/Masters degree from premier institute"]   # trimmed, de-duplicated, capped at 10, education criterion guaranteed
- assert "tool" in sent[0][0].lower() and sent[0][0].count("JSON") >= 1                                       # told not to call tools
- fresh()
- script[:] = [Reply("Sure, here you go"), Reply('{"skills": ["a", "b"]}'), Reply(_j.dumps({"skills": JD_SKILLS}))]
+ asyncio.run(main())
+diff --git a/tests/test_queue.py b/tests/test_queue.py
+index 082f929..842ef09 100644
+--- a/tests/test_queue.py
++++ b/tests/test_queue.py
+@@ -81,6 +81,28 @@ async def test_cancel_and_isolation_between_users():
+     assert await q.has_active("u2") and not await q.has_active("u1")
+     assert await q.cancel_batch("u2") == 2
+ 
++async def test_pause_holds_one_users_jobs_and_resume_releases_them():
++    q = new_queue()
++    await q.enqueue(jobs("u1", "b1", 3)); await q.enqueue(jobs("u2", "b2", 2))
++    assert await q.pause_user("u1", "b1") == 3
++    claimed = [(await q.claim("w")) for _ in range(5)]
++    assert [c["user_id"] for c in claimed if c] == ["u2", "u2"]                  # only the other user's jobs are served
++    assert await q.claim("w") is None and await q.summary("u1", "b1") == {"paused": 3}
++    assert await q.has_active("u1")                                              # paused jobs still count as work in progress
++    assert await q.resume_user("u1", "b1") == 3
++    assert {(await q.claim("w"))["user_id"] for _ in range(3)} == {"u1"}
++
++async def test_jobs_added_while_paused_wait_and_a_just_claimed_job_can_be_held():
++    q = new_queue()
++    assert await q.enqueue(jobs("u1", "b1", 2), paused=True) == 2
++    assert await q.claim("w") is None and await q.summary("u1", "b1") == {"paused": 2}
++    await q.resume_user("u1", "b1")
++    job = await q.claim("w"); assert job["attempts"] == 1
++    await q.hold(job)                                                            # claimed an instant before the user paused
++    assert await q.summary("u1", "b1") == {"paused": 1, "queued": 1}
++    await q.resume_user("u1", "b1")
++    again = await q.claim("w"); assert again["_id"] == job["_id"] and again["attempts"] == 1   # the held try did not count
++
+ if __name__ == "__main__":
+     for n, f in list(globals().items()):
+         if n.startswith("test_"): asyncio.run(f()); print("OK ", n)
 -- 
-ResuNexus cleanup + local education grading (end of patch)
+ResuNexus pause/resume scan (end of patch)

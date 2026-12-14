@@ -71,6 +71,7 @@ class ProcessingStatus(BaseModel):
     processing: bool = False
     error: str = ""         # batch-level problem (e.g. daily Groq limit)
     paused: bool = False    # the queue is waiting (e.g. Groq daily limit); resumes automatically
+    user_paused: bool = False   # the user pressed "Pause scan": nothing is sent to the LLM until they resume
 
 
 class CurrentSession(BaseModel):

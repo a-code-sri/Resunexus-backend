@@ -44,7 +44,13 @@ async def ingest_batch(session, files, batch_id: str, worker):
             return
         group, buf = buf, []
         try:
-            await qj.job_queue.enqueue(group)
+            paused = session.status.user_paused       # files may still be read while the scan is paused;
+            await qj.job_queue.enqueue(group, paused=paused)   # their jobs simply wait on hold
+            if session.status.user_paused != paused:  # the user pressed pause/resume while we were inserting
+                if session.status.user_paused:
+                    await qj.job_queue.pause_user(uid, batch_id)
+                else:
+                    await qj.job_queue.resume_user(uid, batch_id)
             worker.wake()
         except Exception:
             logging.exception("Could not queue %d resumes", len(group))

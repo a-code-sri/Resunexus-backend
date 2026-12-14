@@ -92,7 +92,7 @@ async def load_session(session):
     if queue_jobs.job_queue is not None and session.batch_id:
         counts = await queue_jobs.job_queue.summary(session.user_id, session.batch_id)
 
-    active = counts.get("queued", 0) + counts.get("running", 0)
+    active = counts.get("queued", 0) + counts.get("running", 0) + counts.get("paused", 0)
 
     status = session.status
     status.skipped = meta.get("skipped", 0)
@@ -102,6 +102,7 @@ async def load_session(session):
         status.processed = counts.get("done", 0)
         status.failed = counts.get("dead", 0)
         status.total = sum(counts.values()) + status.skipped
+        status.user_paused = counts.get("paused", 0) > 0      # a scan paused before a restart stays paused
         session.ingest_done = True
     else:
         status.processing = False
