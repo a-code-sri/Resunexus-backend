@@ -1,6 +1,7 @@
 import asyncio
+import itertools
 import json
-from  grading.education import ensure_education_criterion
+from grading.education import ensure_education_criterion
 import os
 import re
 import time
@@ -9,8 +10,8 @@ from typing import List, Tuple
 import logging
 import threading
 
-from  processing.fingerprint import fingerprint
-from  llm_service.cache import (
+from processing.fingerprint import fingerprint
+from llm_service.cache import (
     jd_cache,
     jd_key,
     score_cache,
@@ -21,24 +22,28 @@ from langchain_core.messages import (
     HumanMessage
 )
 from langchain_groq import ChatGroq
-from  llm_service.rate_limiter import (
+from llm_service.rate_limiter import (
     DailyQuotaExceeded,
     classify_error,
     get_limiter,
     retry_after_seconds,
 )
+
+MODEL_NAME = os.getenv(
+    "GROQ_MODEL",
+    "openai/gpt-oss-120b"
+)
+SECONDARY_MODEL_NAME = os.getenv(
+    "GROQ_SECONDARY_MODEL",
+    "openai/gpt-oss-20b"
+)
+SCORING_MODELS = [m for m in dict.fromkeys([MODEL_NAME, SECONDARY_MODEL_NAME]) if m]
+
 llm = ChatGroq(
-    model=os.getenv(
-        "GROQ_MODEL",
-        "llama-3.3-70b-versatile"
-    ),
+    model=MODEL_NAME,
     api_key=os.getenv("GROQ_API_KEY"),
     temperature=0,
     max_retries=0  # retries are handled by _call_groq + the rate limiter
-)
-MODEL_NAME = os.getenv(
-    "GROQ_MODEL",
-    "llama-3.3-70b-versatile"
 )
 
 # Bump a version whenever the matching prompt/rubric changes: cached results
@@ -227,24 +232,10 @@ async def extract_skills_from_jd(
     return skills
 
 
-
 # ---------------------------------------------------------------------------
 # CV scoring: one prompt layout, one cache, shared by both entry points
 # ---------------------------------------------------------------------------
-#
-# Prompt layout (matters for Groq's prompt caching, which only reuses an
-# identical *beginning* of the prompt):
-#
-#     [ system prompt - always identical ]
-#     [ "CV full text: ..." - identical for the same CV ]   <- cacheable prefix
-#     [ task: the criteria + output format - changes ]      <- always last
-#
-# Re-scoring the same CV for different/extra criteria therefore re-uses the
-# expensive part. Both entry points use exactly this layout (and no tool
-# definitions), so they can share the cached prefix with each other.
 
-# Optional: use a different model just for criterion re-scoring
-# (it then gets its own rate-limit bucket, since Groq limits are per model).
 CRITERION_MODEL = os.getenv("GROQ_CRITERION_MODEL")
 
 # Very long CVs are truncated to keep token use predictable.
@@ -269,6 +260,18 @@ SCORING_SYSTEM_PROMPT = (
 
 _clients = {}
 _clients_lock = threading.Lock()
+_rr_counter = itertools.count()
+_rr_lock = threading.Lock()
+
+
+def _pick_scoring_model(cv_hash: str) -> str:
+    """Prefer a model that already cached this CV prefix; otherwise round-robin across SCORING_MODELS."""
+    for m in SCORING_MODELS:
+        if _recently_sent(m, cv_hash):
+            return m
+    with _rr_lock:
+        idx = next(_rr_counter) % len(SCORING_MODELS)
+    return SCORING_MODELS[idx]
 
 
 def _scoring_llm(model: str):
@@ -398,15 +401,19 @@ def _score_with_groq(cv_text: str, cv_hash: str, criteria: List[str], model: str
 def lookup_cached_score(cv_text: str, criterion: str, model: str = None, scope: str = ""):
     """Cached score for (this CV content, this criterion), or None."""
 
-    return score_cache.get(
-        score_key(
-            scope,
-            SCORE_PROMPT_VERSION,
-            model or CRITERION_MODEL or MODEL_NAME,
-            fingerprint(cv_text),
-            criterion,
-        )
+    cv_hash = fingerprint(cv_text)
+    models_to_check = [model] if model else (
+        [CRITERION_MODEL] if CRITERION_MODEL else SCORING_MODELS
     )
+
+    for m in models_to_check:
+        hit = score_cache.get(
+            score_key(scope, SCORE_PROMPT_VERSION, m, cv_hash, criterion)
+        )
+        if hit is not None:
+            return hit
+
+    return None
 
 
 def score_cv_against_skills(
@@ -416,29 +423,35 @@ def score_cv_against_skills(
 ) -> Tuple[List[float], float]:
     """
     Score a CV on all `skills`. Scores already in the cache (same CV content,
-    same criterion) are reused; only the missing ones are sent to Groq.
+    same criterion) are reused; only the missing ones are sent to Groq across
+    SCORING_MODELS in parallel.
     """
 
     cv_hash = fingerprint(cv_text)
     scores = [None] * len(skills)
 
     for i, skill in enumerate(skills):
-        scores[i] = score_cache.get(
-            score_key(scope, SCORE_PROMPT_VERSION, MODEL_NAME, cv_hash, skill)
-        )
+        for m in SCORING_MODELS:
+            hit = score_cache.get(
+                score_key(scope, SCORE_PROMPT_VERSION, m, cv_hash, skill)
+            )
+            if hit is not None:
+                scores[i] = hit
+                break
 
     missing = [i for i, sc in enumerate(scores) if sc is None]
 
     if missing:
+        chosen_model = _pick_scoring_model(cv_hash)
 
         fresh = _score_with_groq(
-            cv_text, cv_hash, [skills[i] for i in missing], MODEL_NAME
+            cv_text, cv_hash, [skills[i] for i in missing], chosen_model
         )
 
         for i, value in zip(missing, fresh):
             scores[i] = value
             score_cache.set(
-                score_key(scope, SCORE_PROMPT_VERSION, MODEL_NAME, cv_hash, skills[i]),
+                score_key(scope, SCORE_PROMPT_VERSION, chosen_model, cv_hash, skills[i]),
                 value,
             )
 
@@ -457,14 +470,13 @@ def score_cv_for_criterion(
 ) -> float:
     """Score one CV against ONE criterion (0-10), using the cache when possible."""
 
-    model = CRITERION_MODEL or MODEL_NAME
-
-    cached = lookup_cached_score(cv_text, criterion, model, scope)
+    cached = lookup_cached_score(cv_text, criterion, scope=scope)
 
     if cached is not None:
         return cached
 
     cv_hash = fingerprint(cv_text)
+    model = CRITERION_MODEL or _pick_scoring_model(cv_hash)
 
     value = _score_with_groq(cv_text, cv_hash, [criterion], model)[0]
 
@@ -473,7 +485,6 @@ def score_cv_for_criterion(
     )
 
     return value
-
 
 
 # ---------------------------------------------------------------------------

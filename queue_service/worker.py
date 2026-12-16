@@ -28,7 +28,7 @@ from  rag.service import index_document_async, sweep_async, user_prefix
 from  session_service.session_manager import sessions
 from  database_service.session_sync import persist_session
 
-WORKERS = int(os.getenv("QUEUE_WORKERS", "1"))
+WORKERS = int(os.getenv("QUEUE_WORKERS", "2"))
 IDLE_POLL_SECONDS = float(os.getenv("QUEUE_POLL_SECONDS", "5"))
 RETRY_BASE_SECONDS = float(os.getenv("QUEUE_RETRY_BASE_SECONDS", "30"))
 QUOTA_PAUSE_SECONDS = float(os.getenv("QUEUE_QUOTA_PAUSE_SECONDS", "3600"))
