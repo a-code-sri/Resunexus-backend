@@ -5,7 +5,8 @@ import zipfile
 import logging
 import uuid
 from io import BytesIO
-
+import shutil
+import tempfile
 from dotenv import load_dotenv
 
 from urllib.parse import quote
@@ -81,7 +82,7 @@ async def lifespan(app: FastAPI):
 
     queue_jobs.init_queue()          # durable job queue (MongoDB)
     await worker.start()             # grades queued resumes in the background
-    asyncio.create_task(asyncio.to_thread(institutes.warmup))   # load MiniLM without delaying startup
+    # asyncio.create_task(asyncio.to_thread(institutes.warmup))   # load MiniLM without delaying startup
 
     yield
 
@@ -204,43 +205,46 @@ async def upload_cv(
 
     # Duplicates are detected by CONTENT while grading (same file name
     # does not mean same resume), so every uploaded file is queued.
-    files = []      # (filename, bytes)
+    tmp_path = None
 
     if filename.endswith(".zip"):
-
-        zip_bytes = await file.read()
-
+        # Stream upload to disk so raw zip bytes never pile up in RAM
+        fd, tmp_path = tempfile.mkstemp(suffix=".zip")
         try:
-            zf = zipfile.ZipFile(io.BytesIO(zip_bytes))
+            with os.fdopen(fd, "wb") as tmp_file:
+                shutil.copyfileobj(file.file, tmp_file)
+
+            with zipfile.ZipFile(tmp_path) as zf:
+                file_names = [
+                    info.filename
+                    for info in zf.infolist()
+                    if not info.is_dir()
+                    and info.filename.lower().endswith((".pdf", ".docx"))
+                ]
         except zipfile.BadZipFile:
+            if tmp_path and os.path.exists(tmp_path):
+                os.remove(tmp_path)
             raise HTTPException(status_code=400, detail="The ZIP file is not valid.")
 
-        with zf:
+        if not file_names:
+            os.remove(tmp_path)
+            return {
+                "message": "No new resumes to process.",
+                "total": 0
+            }
 
-            for info in zf.infolist():
-
-                name = info.filename.lower()
-
-                if info.is_dir() or not (name.endswith(".pdf") or name.endswith(".docx")):
-                    continue
-
-                files.append((info.filename, zf.read(info)))
-
+        total_files = len(file_names)
+        payload = tmp_path
     else:
-
-        files.append((file.filename, await file.read()))
-
-    if not files:
-        return {
-            "message": "No new resumes to process.",
-            "total": 0
-        }
+        single_bytes = await file.read()
+        total_files = 1
+        payload = [(file.filename, single_bytes)]
 
     if not session.batch_id:
         session.batch_id = uuid.uuid4().hex
 
     status = session.status
-    status.total = len(files)
+    status.total = total_files
     status.processed = 0
     status.failed = 0
     status.skipped = 0
@@ -252,11 +256,11 @@ async def upload_cv(
     # Return at once. In the background the files are read and turned into
     # durable queue jobs; the worker grades them one by one and the leaderboard
     # fills in live (the frontend polls /status and /results).
-    background_tasks.add_task(ingest_batch, session, files, session.batch_id, worker)
+    background_tasks.add_task(ingest_batch, session, payload, session.batch_id, worker)
 
     return {
         "message": "Processing started.",
-        "total": len(files)
+        "total": total_files
     }
 
 

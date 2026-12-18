@@ -10,7 +10,8 @@ starts while the rest of a big ZIP is still being read.
 
 import asyncio
 import logging
-
+import os
+import zipfile
 import queue_service.jobs as qj
 from  processing.file_store import file_store
 from  processing.cleanup import clean_resume_text
@@ -30,7 +31,16 @@ def _prepare(name: str, data: bytes) -> str:
         raise ValueError("No readable text found in this file.")
     return text
 
-
+def _iter_files(files):
+    """Yield (name, bytes) one at a time from either a ZIP path or a list."""
+    if isinstance(files, str):
+        with zipfile.ZipFile(files) as zf:
+            for info in zf.infolist():
+                if info.is_dir() or not info.filename.lower().endswith((".pdf", ".docx")):
+                    continue
+                yield info.filename, zf.read(info)
+    else:
+        yield from files
 async def ingest_batch(session, files, batch_id: str, worker):
 
     uid = session.user_id
@@ -58,7 +68,7 @@ async def ingest_batch(session, files, batch_id: str, worker):
             session.status.error = "Some resumes could not be queued. Please upload them again."
 
     try:
-        for name, data in files:
+        for name, data in _iter_files(files):
 
             if session.batch_id != batch_id:          # new JD / reset: stop
                 return
@@ -90,6 +100,11 @@ async def ingest_batch(session, files, batch_id: str, worker):
         await flush()
 
     finally:
+        if isinstance(files, str) and os.path.exists(files):
+            try:
+                os.remove(files)
+            except OSError:
+                pass
         if session.batch_id == batch_id:
             session.ingest_done = True
-            await worker.after_job(session)           # nothing left to grade? finish now
+            await worker.after_job(session)           # nothing left to grade? finish now      # nothing left to grade? finish now
